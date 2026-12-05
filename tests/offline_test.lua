@@ -1,0 +1,287 @@
+-- Offline test: runs pragmata_camera.lua against a fake REFramework API.
+-- Run from the repo root with Lua 5.4:  lua tests/offline_test.lua
+local SCRIPT = SCRIPT_PATH or "reframework/autorun/pragmata_camera.lua"
+
+---------------------------------------------------------------- fake engine objects
+local function obj(t, methods)
+    t.m = methods
+    function t:call(name, ...)
+        local f = self.m[name]
+        assert(f, "unexpected call " .. name)
+        return f(self, ...)
+    end
+    function t:get_address() return self.addr end
+    function t:get_type_definition() return { get_full_name = function() return "fake" end } end
+    return t
+end
+local next_addr = 0
+local function transform(pos, parent)
+    next_addr = next_addr + 1
+    local tr = obj({ pos = pos, rot = { w = 1, x = 0, y = 0, z = 0 }, parent = parent, children = {}, addr = next_addr }, {
+        get_Position = function(s) return s.pos end, set_Position = function(s, p) s.pos = p end,
+        get_Rotation = function(s) return s.rot end, set_Rotation = function(s, r) s.rot = r end,
+        get_Parent = function(s) return s.parent end,
+        get_Child = function(s) return s.children[1] end,
+        get_Next = function(s)
+            local sib = s.parent and s.parent.children or {}
+            for i, c in ipairs(sib) do if c == s then return sib[i + 1] end end
+        end,
+        get_GameObject = function(s) return s.go end,
+    })
+    if parent then parent.children[#parent.children + 1] = tr end
+    return tr
+end
+local function gameobject(name, tr)
+    local go = obj({ name = name, tr = tr, comps = {} }, {
+        get_Transform = function(s) return s.tr end, get_Name = function(s) return s.name end,
+        ["getComponent(System.Type)"] = function(s, t) return s.comps[t] end,
+    })
+    tr.go = go
+    return go
+end
+local function component(go, tname, extra)
+    local c = obj({ enabled = true, vals = {} }, {
+        get_Enabled = function(s) return s.enabled end, set_Enabled = function(s, v) s.enabled = v end,
+        get_GameObject = function() return go end,
+    })
+    for k, f in pairs(extra or {}) do c.m[k] = f end
+    go.comps[tname] = c
+    return c
+end
+
+-- Camera at origin looking down -Z.
+local cam_tr = transform({ x = 0, y = 0, z = 0 })
+local cam_go = gameobject("MainCamera", cam_tr)
+local camera = component(cam_go, "via.Camera", {
+    get_FOV = function(s) return s.fov end, set_FOV = function(s, v) s.fov = v end,
+    get_NearClipPlane = function() return 0.1 end, set_NearClipPlane = function() end,
+    get_FarClipPlane = function() return 1000 end, set_FarClipPlane = function() end,
+})
+camera.fov = 60
+local fog = component(cam_go, "via.render.Fog")
+local dof = component(cam_go, "via.render.DepthOfField")
+dof.vals.FocusDistance, dof.vals.Enabled, dof.vals.NearBlur = 2.0, true, true
+
+-- Player 3 m ahead (motion on root and on a child: must dedupe), NPC 5 m behind, far NPC out of radius.
+local pl_tr = transform({ x = 0, y = 0, z = -3 })
+local pl_go = gameobject("pl0000", pl_tr)
+local body_tr = transform({ x = 0, y = 0, z = -3 }, pl_tr)
+local body_go = gameobject("body", body_tr)
+local body_mesh = component(body_go, "via.render.Mesh")
+local hair_tr = transform({ x = 0, y = 1, z = -3 }, pl_tr)
+local hair_mesh = component(gameobject("hair", hair_tr), "via.render.Strands", { -- strand hair: hidden via Opacity, as in game
+    get_Opacity = function(s) return s.opacity end, set_Opacity = function(s, v) s.opacity = v end })
+hair_mesh.opacity = 0.8
+local npc_tr = transform({ x = 0, y = 0, z = 5 })
+local npc_mesh = component(gameobject("npc", npc_tr), "via.render.Mesh")
+local far_tr = transform({ x = 500, y = 0, z = 0 })
+gameobject("far", far_tr)
+local motions = {
+    component(pl_go, "via.motion.Motion"), component(body_go, "via.motion.Motion"),
+    component(npc_tr.go, "via.motion.Motion"), component(far_tr.go, "via.motion.Motion"),
+}
+
+---------------------------------------------------------------- fake REFramework API
+local function method(name, nparams, ret, fn) return {
+    get_name = function() return name end, get_num_params = function() return nparams end,
+    get_return_type = function() return { get_full_name = function() return ret end } end,
+    call = function(_, o, ...) return fn(o, ...) end,
+} end
+local function prop_methods(list) -- list of {name, ret, has_setter}
+    local ms = {}
+    for _, p in ipairs(list) do
+        ms[#ms + 1] = method("get_" .. p[1], 0, p[2], function(o) return o.vals[p[1]] end)
+        if p[3] then ms[#ms + 1] = method("set_" .. p[1], 1, "System.Void", function(o, v) o.vals[p[1]] = v end) end
+    end
+    ms[#ms + 1] = method("get_Mode", 0, "System.Int32", function() return 0 end) -- ints are skipped
+    return ms
+end
+local hooks, entries, pre_entries, gui_cb, frame_cb, ui_cb, reset_cb, save_cb = {}, {}, {}, nil, nil, nil, nil, nil
+local app = { speed = 1.0 }
+local TYPES = {
+    ["via.render.DepthOfField"] = prop_methods({ { "FocusDistance", "System.Single", true }, { "Enabled", "System.Boolean", true },
+        { "NearBlur", "System.Boolean", true }, { "ReadOnly", "System.Single", false } }),
+    ["via.render.Fog"] = prop_methods({}),
+    ["via.render.Mesh"] = { method("set_Enabled", 1, "System.Void", function() end) },
+    ["via.render.Strands"] = { method("set_Opacity", 1, "System.Void", function() end) },
+    ["app.CameraBlender"] = { method("lateUpdate", 0, "System.Void", function() end) },
+}
+local function typedef(name)
+    local ms = TYPES[name]
+    if not ms then return nil end
+    return {
+        get_methods = function() return ms end,
+        get_method = function(_, n) for _, m in ipairs(ms) do if m.get_name() == n then return m end end end,
+        get_full_name = function() return name end,
+    }
+end
+local KNOWN = { ["via.render.Mesh"] = 1, ["via.motion.Motion"] = 1, ["via.render.Fog"] = 1, ["via.render.DepthOfField"] = 1,
+    ["via.render.MotionBlur"] = 1 }
+local saved_cfg, selftest
+local config_file = { enabled = true, fx_fog = false, fx_params = { ["via.render.DepthOfField"] = { FocusDistance = 5.0 },
+    ["app.Bad"] = { X = 1 } }, bookmarks = { { x = 1, y = 2, z = 3, yaw = 0, pitch = 0, roll = 0 }, { x = 0 / 0 } } }
+local keys_down = {}
+local imgui_click = {}
+
+json = {
+    load_file = function(f) if f == "pragmata_camera_config.json" then return config_file end end,
+    dump_file = function(f, t) if f == "pragmata_camera_config.json" then saved_cfg = t else selftest = t end end,
+}
+log = { info = function() end }
+reframework = { is_key_down = function(_, vk) return keys_down[vk] == true end }
+Vector3f = { new = function(x, y, z) return { x = x, y = y, z = z } end }
+Quaternion = { new = function(w, x, y, z) return { w = w, x = x, y = y, z = z } end }
+local scene = obj({}, { ["findComponents(System.Type)"] = function(_, t)
+    assert(t == "via.motion.Motion")
+    return { get_elements = function() return motions end }
+end })
+sdk = {
+    get_primary_camera = function() return camera end,
+    find_type_definition = function(n)
+        if n == "via.Application" or n == "via.SceneManager" then return {} end
+        return typedef(n)
+    end,
+    typeof = function(n) return (KNOWN[n] or TYPES[n]) and n or nil end,
+    get_native_singleton = function(n) return n end,
+    call_native_func = function(o, _, name, v)
+        if o == "via.SceneManager" and name == "get_CurrentScene" then return scene end
+        if name == "set_GlobalSpeed" then app.speed = v return end
+        if name == "get_GlobalSpeed" then return app.speed end
+    end,
+    hook = function(m, pre, post) hooks[#hooks + 1] = post end,
+}
+re = {
+    on_pre_application_entry = function(n, f) pre_entries[n] = pre_entries[n] or {}; table.insert(pre_entries[n], f) end,
+    on_application_entry = function(n, f) entries[n] = entries[n] or {}; table.insert(entries[n], f) end,
+    on_pre_gui_draw_element = function(f) gui_cb = f end,
+    on_frame = function(f) frame_cb = f end,
+    on_draw_ui = function(f) ui_cb = f end,
+    on_config_save = function(f) save_cb = f end,
+    on_script_reset = function(f) reset_cb = f end,
+}
+imgui = {
+    tree_node = function() return true end, tree_pop = function() end, text = function() end, same_line = function() end,
+    checkbox = function(_, v) return false, v end, slider_float = function(_, v) return false, v end,
+    drag_float = function(_, v) return false, v end, combo = function(_, v) return false, v end,
+    button = function(label) if imgui_click[label] then imgui_click[label] = nil return true end return false end,
+}
+
+---------------------------------------------------------------- helpers
+local fails, count = 0, 0
+local function check(name, ok, detail)
+    count = count + 1
+    if not ok then fails = fails + 1; print("FAIL " .. name .. (detail and ("  " .. tostring(detail)) or "")) end
+end
+local function near(a, b) return math.abs(a - b) < 1e-4 end
+local function run_all(list) for _, f in ipairs(list or {}) do f() end end
+local function frame()
+    frame_cb()
+    hooks[1]()                               -- app.CameraBlender.lateUpdate post-hook (apply)
+    run_all(pre_entries.BeginRendering)
+    local during = { fog = fog.enabled, focus = dof.vals.FocusDistance, fov = camera.fov, z = cam_tr.pos.z }
+    run_all(entries.EndRendering)            -- restore
+    return during
+end
+local function press(vk) keys_down[vk] = true; frame(); keys_down[vk] = nil; frame() end
+
+---------------------------------------------------------------- tests
+local M = dofile(SCRIPT)
+
+-- pure helpers
+local y, p = M.yaw_pitch(M.qeuler(30, -20, 10))
+check("yaw_pitch", near(y, 30) and near(p, -20), y .. " " .. p)
+local bms = M.sanitize_bookmarks({ { x = 1, y = 2, z = 3, yaw = 4, pitch = 5, roll = 6 }, { x = 0 / 0, y = 0, z = 0, yaw = 0, pitch = 0, roll = 0 }, "x", {} })
+check("bookmarks.sanitize", #bms == 1 and bms[1].name == "View 1" and bms[1].roll == 6)
+local many = {}
+for i = 1, 15 do many[i] = { x = i, y = 0, z = 0, yaw = 0, pitch = 0, roll = 0 } end
+check("bookmarks.cap", #M.sanitize_bookmarks(many) == 10)
+check("bookmarks.nontable", #M.sanitize_bookmarks(nil) == 0)
+local sp = M.sanitize_params({ ["via.render.Fog"] = { A = 1, B = "x", C = true, D = 0 / 0 }, ["app.X"] = { A = 1 }, ["via.render.Empty"] = {} })
+check("params.sanitize", sp["via.render.Fog"].A == 1 and sp["via.render.Fog"].C == true and sp["via.render.Fog"].B == nil
+    and sp["via.render.Fog"].D == nil and sp["app.X"] == nil and sp["via.render.Empty"] == nil)
+local pl = M.prop_list({ { name = "get_B", nparams = 0, ret = "System.Single" }, { name = "get_A", nparams = 0, ret = "System.Boolean" },
+    { name = "get_Enabled", nparams = 0, ret = "System.Boolean" }, { name = "get_C", nparams = 1, ret = "System.Single" },
+    { name = "get_D", nparams = 0, ret = "System.Int32" }, { name = "get_E", nparams = 0, ret = "System.Single" } },
+    function(n) return n ~= "set_E" end)
+check("prop_list", #pl == 2 and pl[1].name == "A" and pl[1].kind == "bool" and pl[2].name == "B" and pl[2].kind == "float")
+check("pick_nearest", M.pick_nearest({ { dist = 0.1, ahead = true }, { dist = 2, ahead = false }, { dist = 3, ahead = true } }) == 3)
+check("pick_nearest.none", M.pick_nearest({ { dist = 2, ahead = false } }) == nil)
+
+-- frame cycle: overrides during render, game values restored after
+local d = frame()
+check("fx.disabled_during_render", d.fog == false)
+check("fx.restored", fog.enabled == true)
+check("params.applied_during_render", d.focus == 5.0, d.focus)
+check("params.restored", dof.vals.FocusDistance == 2.0, dof.vals.FocusDistance)
+check("fov.restored", camera.fov == 60)
+
+-- HUD
+check("hud.shown", gui_cb({}, {}) == true)
+press(0x77) -- F8
+check("hud.hidden", gui_cb({}, {}) == false)
+local function gui(name) local g = gameobject(name, transform({ x = 0, y = 0, z = 0 })); return obj({}, { get_GameObject = function() return g end }) end
+check("hud.hud_element_hidden", gui_cb(gui("ui2120Gui"), {}) == false)
+check("hud.pause_menu_kept", gui_cb(gui("ui5000Gui"), {}) == true)
+check("hud.fade_kept", gui_cb(gui("BlackFade_HighLayer"), {}) == true)
+check("hud.dialog_kept", gui_cb(gui("ui0092Gui"), {}) == true)
+press(0x77)
+check("hud.shown_again", gui_cb({}, {}) == true)
+
+-- characters: F9 hides the nearest one ahead (player), not the NPC behind
+press(0x78)
+check("chars.player_hidden", body_mesh.enabled == false and hair_mesh.opacity == 0 and hair_mesh.enabled == true)
+check("chars.npc_visible", npc_mesh.enabled == true)
+body_mesh.enabled = true -- game turns a mesh back on
+frame()
+check("chars.reenforced", body_mesh.enabled == false)
+press(0x78)
+check("chars.shown", body_mesh.enabled == true and hair_mesh.opacity == 0.8)
+-- scene change: the hidden player leaves the scene, a new one appears; F9 hides the new one instead of "show all"
+press(0x78)
+local old_motions = motions
+local pl2_tr = transform({ x = 0, y = 0, z = -3 })
+local pl2_go = gameobject("pl0000", pl2_tr)
+local pl2_mesh = component(pl2_go, "via.render.Mesh")
+motions = { component(pl2_go, "via.motion.Motion") }
+press(0x78)
+check("chars.hide_after_scene_change", pl2_mesh.enabled == false)
+press(0x78)
+check("chars.shown_after_scene_change", pl2_mesh.enabled == true)
+motions = old_motions; body_mesh.enabled = true; hair_mesh.opacity = 0.8 -- back to a fresh scene
+
+-- free camera hides HUD, moves, saves and restores a view
+press(0x76) -- F7
+check("freecam.hud_hidden", gui_cb({}, {}) == false)
+keys_down[0x49] = true -- I: forward
+for _ = 1, 5 do frame() end
+keys_down[0x49] = nil
+imgui_click["Save current free-camera view"] = true
+ui_cb()
+save_cb()
+check("bookmark.saved", saved_cfg and #saved_cfg.bookmarks == 2, saved_cfg and #saved_cfg.bookmarks)
+check("bookmark.loaded_from_file", saved_cfg.bookmarks[1].x == 1)
+check("params.bad_type_dropped", saved_cfg.fx_params["app.Bad"] == nil)
+press(0x76) -- freecam off
+imgui_click["Go##bm1"] = true
+ui_cb()
+d = frame()
+check("bookmark.goto", d.z == 3, d.z)
+check("camera.restored_after_freecam", cam_tr.pos.z == 0)
+
+-- in-game self-test runs against the fake engine
+imgui_click["Run self-test"] = true
+ui_cb()
+local failed = {}
+for _, c in ipairs(selftest and selftest.checks or {}) do if not c.ok then failed[#failed + 1] = c.name .. ":" .. tostring(c.detail) end end
+check("selftest.pass", selftest and selftest.pass, table.concat(failed, " "))
+
+-- pause and script reset
+press(0x79) -- F10
+check("pause.speed", app.speed < 0.01, app.speed)
+press(0x78) -- hide player again
+reset_cb()
+check("reset.shows_chars", body_mesh.enabled == true)
+check("reset.speed", app.speed == 1.0)
+
+print(string.format("%d/%d checks passed", count - fails, count))
+if fails > 0 then os.exit(1) end

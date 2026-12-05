@@ -1,6 +1,6 @@
 -- PRAGMATA Camera Mod (REFramework Lua)
 -- Open the REFramework menu (Insert) -> Script Generated UI -> "PRAGMATA Camera".
--- Hotkeys: F6 toggle mod, F7 toggle free camera.
+-- Hotkeys: F6 toggle mod, F7 toggle free camera, F8 hide HUD, F9 hide nearest character / show all, F10 pause.
 -- Free camera: I/K forward/back, J/L left/right, U/O down/up, arrow keys look, Z/C roll, Shift fast, Ctrl slow.
 
 local MOD = "PRAGMATA Camera"
@@ -9,7 +9,9 @@ local REQUEST_FILE = "pragmata_camera_selftest_request.json"
 local RESULT_FILE = "pragmata_camera_selftest.json"
 
 local VK = { SHIFT = 0x10, CTRL = 0x11, LEFT = 0x25, UP = 0x26, RIGHT = 0x27, DOWN = 0x28,
-    C = 0x43, I = 0x49, J = 0x4A, K = 0x4B, L = 0x4C, O = 0x4F, U = 0x55, Z = 0x5A, F6 = 0x75, F7 = 0x76 }
+    C = 0x43, I = 0x49, J = 0x4A, K = 0x4B, L = 0x4C, O = 0x4F, U = 0x55, Z = 0x5A,
+    F6 = 0x75, F7 = 0x76, F8 = 0x77, F9 = 0x78, F10 = 0x79 }
+local MAX_BOOKMARKS = 10
 
 local DEFAULTS = {
     enabled = true,
@@ -30,6 +32,18 @@ local DEFAULTS = {
     restore_after_render = true, -- undo our changes after each frame so the game's camera logic never sees them
     apply_entry = 1,         -- index into ENTRIES below
     fx_dof = true, fx_motion_blur = true, fx_lens_flare = true, fx_lens_distortion = true, fx_fog = true,
+    hide_hud = false,        -- F8
+    freecam_hide_hud = true, -- hide HUD automatically while free camera is on
+    char_radius = 30.0,      -- metres around the game camera scanned for characters
+    bookmarks = {},          -- saved free-camera views: {x,y,z,yaw,pitch,roll}
+    fx_params = {},          -- render parameter overrides: { ["via.render.X"] = { Prop = value } }
+}
+
+-- Camera components probed for the parameter editor (missing types are skipped).
+local PARAM_TYPES = {
+    "via.render.DepthOfField", "via.render.ToneMapping", "via.render.ColorCorrect", "via.render.Bloom",
+    "via.render.MotionBlur", "via.render.FakeLensflare", "via.render.PolynomialLens", "via.render.Fog",
+    "via.render.FilmGrain", "via.render.ChromaticAberration", "via.render.LensDistortion",
 }
 
 -- Post effects living on MainCamera; unchecked = disabled while the mod is active.
@@ -80,10 +94,72 @@ function M.fov(game_fov, cfg)
     local v = cfg.fov_mode == 2 and cfg.fov_absolute or game_fov + cfg.fov_offset
     return M.clamp(v, 1.0, 170.0)
 end
+-- Config tables come from a user-editable file: keep only well-formed entries.
+local POSE_KEYS = { "x", "y", "z", "yaw", "pitch", "roll" }
+function M.valid_pose(b)
+    if type(b) ~= "table" then return false end
+    for _, k in ipairs(POSE_KEYS) do
+        if type(b[k]) ~= "number" or b[k] ~= b[k] then return false end -- b ~= b rejects NaN
+    end
+    return true
+end
+function M.sanitize_bookmarks(t)
+    local out = {}
+    if type(t) ~= "table" then return out end
+    for _, b in ipairs(t) do
+        if #out >= MAX_BOOKMARKS then break end
+        if M.valid_pose(b) then
+            local c = { name = type(b.name) == "string" and b.name or ("View " .. (#out + 1)) }
+            for _, k in ipairs(POSE_KEYS) do c[k] = b[k] end
+            out[#out + 1] = c
+        end
+    end
+    return out
+end
+function M.sanitize_params(t)
+    local out = {}
+    if type(t) ~= "table" then return out end
+    for tname, props in pairs(t) do
+        if type(tname) == "string" and tname:match("^via%.render%.") and type(props) == "table" then
+            local p = {}
+            for k, v in pairs(props) do
+                local tv = type(v)
+                if type(k) == "string" and ((tv == "number" and v == v) or tv == "boolean") then p[k] = v end
+            end
+            if next(p) then out[tname] = p end
+        end
+    end
+    return out
+end
+-- Editable properties of a type: getter "get_X" (no params, float/bool) with a matching "set_X".
+-- methods: list of { name, nparams, ret }; has_setter(name) -> bool.
+local PROP_KINDS = { ["System.Single"] = "float", ["System.Boolean"] = "bool" }
+function M.prop_list(methods, has_setter)
+    local out = {}
+    for _, m in ipairs(methods) do
+        local prop = m.name:match("^get_(.+)$")
+        local kind = PROP_KINDS[m.ret]
+        if prop and kind and m.nparams == 0 and prop ~= "Enabled" and has_setter("set_" .. prop) then
+            out[#out + 1] = { name = prop, kind = kind }
+        end
+    end
+    table.sort(out, function(a, b) return a.name < b.name end)
+    return out
+end
+-- First entry (list sorted by distance) in front of the view and not inside the camera.
+function M.pick_nearest(list)
+    for i, e in ipairs(list) do
+        if e.ahead and e.dist > 0.3 then return i end
+    end
+    return nil
+end
 
 ---------------------------------------------------------------- config
 local cfg = {}
-local function reset_cfg() for k, v in pairs(DEFAULTS) do cfg[k] = v end end
+local function reset_cfg()
+    for k, v in pairs(DEFAULTS) do cfg[k] = v end
+    cfg.bookmarks, cfg.fx_params = {}, {} -- fresh tables, never alias DEFAULTS
+end
 reset_cfg()
 do
     local loaded = json.load_file(CFG_FILE)
@@ -92,6 +168,8 @@ do
             if DEFAULTS[k] ~= nil and type(v) == type(DEFAULTS[k]) then cfg[k] = v end
         end
     end
+    cfg.bookmarks = M.sanitize_bookmarks(cfg.bookmarks)
+    cfg.fx_params = M.sanitize_params(cfg.fx_params)
 end
 local dirty, last_save = false, 0
 local function save_cfg() json.dump_file(CFG_FILE, cfg); dirty = false; last_save = os.clock() end
@@ -104,9 +182,11 @@ local state = {
     saved = nil,         -- values to restore after render
     last_time = nil,
     applied_speed = nil,
+    paused = false,      -- F10
     frames = 0, restores = 0, errors = 0, last_error = nil,
 }
 
+local function to_q(r) return { w = r.w, x = r.x, y = r.y, z = r.z } end
 local function get_camera()
     local cam = sdk.get_primary_camera()
     if not cam then return nil end
@@ -129,6 +209,150 @@ local function disable_effects(go, out)
     end
 end
 
+-- Render parameter editor: reflected float/bool properties of camera components.
+local ptypes = {} -- type name -> { td, rt, props = { {name, kind, get, set} } } or false when missing
+local function param_type(tname)
+    if ptypes[tname] == nil then
+        local td = sdk.find_type_definition(tname)
+        local rt = td and sdk.typeof(tname)
+        if not rt then ptypes[tname] = false; return false end
+        local methods = {}
+        for _, m in ipairs(td:get_methods()) do
+            local ret = m:get_return_type()
+            methods[#methods + 1] = { name = m:get_name(), nparams = m:get_num_params(), ret = ret and ret:get_full_name() or "" }
+        end
+        local props = M.prop_list(methods, function(n) return td:get_method(n) ~= nil end)
+        for _, p in ipairs(props) do p.get, p.set = td:get_method("get_" .. p.name), td:get_method("set_" .. p.name) end
+        ptypes[tname] = { td = td, rt = rt, props = props, by_name = {} }
+        for _, p in ipairs(props) do ptypes[tname].by_name[p.name] = p end
+    end
+    return ptypes[tname]
+end
+local function param_comp(go, tname)
+    local t = param_type(tname)
+    return t and go:call("getComponent(System.Type)", t.rt), t
+end
+-- The game re-applies render settings every frame, so overrides are set before rendering and undone after.
+local function apply_params(go, out)
+    for tname, props in pairs(cfg.fx_params) do
+        local comp, t = param_comp(go, tname)
+        if comp then
+            for name, v in pairs(props) do
+                local p = t.by_name[name]
+                if p then
+                    out[#out + 1] = { comp = comp, set = p.set, old = p.get:call(comp) }
+                    p.set:call(comp, v)
+                    state.param_check = tname .. "." .. name .. " want " .. tostring(v) .. " got " .. tostring(p.get:call(comp))
+                end
+            end
+        end
+    end
+end
+
+-- Character hiding: roots of everything with a via.motion.Motion (animated) near the game camera.
+local chars = { list = {}, hidden = {} } -- hidden: root address -> { name, meshes, off = {index -> original value} }
+local scene_td, motion_t, render_ts
+-- How each renderable is hidden. Strand hair ignores Enabled (checked in game), but Opacity 0 hides it.
+local HIDERS = {
+    { type = "via.render.Mesh", get = "get_Enabled", set = "set_Enabled", off = false },
+    { type = "via.render.Strands", get = "get_Opacity", set = "set_Opacity", off = 0.0 },
+}
+local function get_scene()
+    scene_td = scene_td or sdk.find_type_definition("via.SceneManager")
+    local sm = sdk.get_native_singleton("via.SceneManager")
+    return sm and scene_td and sdk.call_native_func(sm, scene_td, "get_CurrentScene")
+end
+local function root_of(tr)
+    local p = tr:call("get_Parent")
+    while p do tr = p; p = tr:call("get_Parent") end
+    return tr
+end
+local function collect_meshes(tr, out, budget)
+    if not render_ts then
+        render_ts = {}
+        for _, h in ipairs(HIDERS) do
+            local td = sdk.find_type_definition(h.type)
+            if td and td:get_method(h.set) then render_ts[#render_ts + 1] = { t = sdk.typeof(h.type), h = h } end
+        end
+    end
+    local stack = { tr }
+    while #stack > 0 and budget > 0 do -- shortcut: 4096-node cap so a huge root can't stall a frame
+        local t = table.remove(stack)
+        budget = budget - 1
+        local go = t:call("get_GameObject")
+        for _, rt in ipairs(render_ts) do
+            local m = go:call("getComponent(System.Type)", rt.t)
+            if m then out[#out + 1] = { c = m, h = rt.h } end
+        end
+        local c = t:call("get_Child")
+        while c do stack[#stack + 1] = c; c = c:call("get_Next") end
+    end
+    return out
+end
+local function game_view()
+    -- shortcut: reads the live camera; with "restore after render" off this is the modded view, not the game's.
+    local cam, tr = get_camera()
+    if not cam then return nil end
+    local p = tr:call("get_Position")
+    return { x = p.x, y = p.y, z = p.z, fwd = M.qrot(to_q(tr:call("get_Rotation")), { x = 0, y = 0, z = -1 }) }
+end
+local function scan_characters()
+    local view, scene = game_view(), get_scene()
+    if not (view and scene) then chars.list = {}; return 0 end
+    motion_t = motion_t or sdk.typeof("via.motion.Motion")
+    local arr = motion_t and scene:call("findComponents(System.Type)", motion_t)
+    local seen, list = {}, {}
+    local _, cam_tr = get_camera()
+    if cam_tr then seen[root_of(cam_tr):get_address()] = true end -- the camera rig itself (CameraBlender) is animated too
+    for _, m in ipairs(arr and arr:get_elements() or {}) do
+        local go = m:call("get_GameObject")
+        local tr = go and root_of(go:call("get_Transform"))
+        local key = tr and tr:get_address()
+        if key and not seen[key] then
+            seen[key] = true
+            local p = tr:call("get_Position")
+            local d = { x = p.x - view.x, y = p.y - view.y, z = p.z - view.z }
+            local dist = math.sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
+            local meshes = dist <= cfg.char_radius and collect_meshes(tr, {}, 4096)
+            if meshes and #meshes > 0 then -- skip invisible rigs (e.g. CameraBlender)
+                -- 1 m slack: a third-person camera sits over the player, whose root (feet) was 0.5 m behind the view plane in game.
+                local fd = d.x * view.fwd.x + d.y * view.fwd.y + d.z * view.fwd.z
+                list[#list + 1] = { key = key, tr = tr, name = tr:call("get_GameObject"):call("get_Name") or "?", dist = dist,
+                    meshes = meshes, fd = fd, ahead = fd > -1.0 }
+            end
+        end
+    end
+    -- Forget hidden objects that left the scene (area change, return to title): calls on them still succeed, so
+    -- enforce_hidden can't notice, and a stale entry would make F9 "show all" instead of hiding.
+    if arr then for k in pairs(chars.hidden) do if not seen[k] then chars.hidden[k] = nil end end end
+    table.sort(list, function(a, b) return a.dist < b.dist end)
+    chars.list = list
+    return #list
+end
+local function hide_char(e)
+    if chars.hidden[e.key] then return end
+    chars.hidden[e.key] = { name = e.name, meshes = e.meshes, off = {} }
+end
+local function show_char(key)
+    local h = chars.hidden[key]
+    chars.hidden[key] = nil
+    if not h then return end
+    pcall(function() for i, v in pairs(h.off) do local m = h.meshes[i]; m.c:call(m.h.set, v) end end)
+end
+local function show_all() for k in pairs(chars.hidden) do show_char(k) end end
+-- Re-applied every frame: the game may switch meshes back on (LOD, equipment changes).
+local function enforce_hidden()
+    for k, h in pairs(chars.hidden) do
+        local ok = pcall(function()
+            for i, m in ipairs(h.meshes) do
+                local v = m.c:call(m.h.get)
+                if v ~= m.h.off then h.off[i] = v; m.c:call(m.h.set, m.h.off) end
+            end
+        end)
+        if not ok then chars.hidden[k] = nil end -- object destroyed (area change): forget it
+    end
+end
+
 local app_td, app_obj
 local function app_call(name, ...)
     app_td = app_td or sdk.find_type_definition("via.Application")
@@ -138,7 +362,7 @@ local function app_call(name, ...)
 end
 local function update_game_speed()
     local want = cfg.game_speed
-    if state.freecam and cfg.freecam_freeze then want = 0.0 end
+    if state.paused or (state.freecam and cfg.freecam_freeze) then want = 0.0 end
     want = math.max(want, 0.001) -- GlobalSpeed 0 makes game scripts throw DivideByZeroException
     if want ~= state.applied_speed then
         local ok, err = pcall(app_call, "set_GlobalSpeed", want)
@@ -146,7 +370,6 @@ local function update_game_speed()
     end
 end
 
-local function to_q(r) return { w = r.w, x = r.x, y = r.y, z = r.z } end
 local function key(vk) return reframework:is_key_down(vk) end
 
 local function update_free(dt, base_pos, base_rot)
@@ -190,6 +413,7 @@ local function restore()
     s.cam:call("set_NearClipPlane", s.near)
     s.cam:call("set_FarClipPlane", s.far)
     for _, comp in ipairs(s.fx) do comp:call("set_Enabled", true) end
+    for i = #s.params, 1, -1 do local p = s.params[i]; p.set:call(p.comp, p.old) end
     state.restores = state.restores + 1
 end
 
@@ -206,7 +430,7 @@ local function apply()
 
     local pos, rot = tr:call("get_Position"), tr:call("get_Rotation")
     local fov, near, far = cam:call("get_FOV"), cam:call("get_NearClipPlane"), cam:call("get_FarClipPlane")
-    state.saved = { cam = cam, tr = tr, pos = pos, rot = rot, fov = fov, near = near, far = far, go = go, fx = {} }
+    state.saved = { cam = cam, tr = tr, pos = pos, rot = rot, fov = fov, near = near, far = far, go = go, fx = {}, params = {} }
 
     local new_pos, new_q
     if state.freecam then
@@ -264,12 +488,43 @@ for i, e in ipairs(ENTRIES) do
         register(e[2], fn)
     end
 end
--- The game re-applies render settings after lateUpdate, so effects are switched off as late as possible.
+-- The game re-applies render settings after lateUpdate, so effects are changed as late as possible.
 re.on_pre_application_entry("BeginRendering", guarded(function()
     local s = state.saved
-    if s and #s.fx == 0 then disable_effects(s.go, s.fx); state.fx_disabled = #s.fx end
+    if not s or s.fx_done then return end
+    s.fx_done = true
+    disable_effects(s.go, s.fx)
+    apply_params(s.go, s.params)
+    state.fx_disabled, state.params_applied = #s.fx, #s.params
 end))
 re.on_application_entry("EndRendering", guarded(restore))
+
+-- HUD: skip drawing GUI elements. The callback must return a boolean (false = don't draw).
+local function hud_hidden() return cfg.hide_hud or (state.freecam and cfg.freecam_hide_hud) end
+local hud_supported = re.on_pre_gui_draw_element ~= nil
+if hud_supported then
+    -- GUIs left visible while the HUD is hidden: screen fades, system UI (ui0xxx: confirm dialogs, cursor)
+    -- and menus (ui5000Gui is the pause menu). The gameplay HUD seen in game is ui2xxx.
+    -- shortcut: names seen in game; add patterns here if another menu disappears.
+    local HUD_KEEP = { "Fade", "^ui0", "^ui5" }
+    re.on_pre_gui_draw_element(function(element, context)
+        if not hud_hidden() then return true end
+        local ok, name = pcall(function() return element:call("get_GameObject"):call("get_Name") end)
+        if ok and name then
+            for _, pat in ipairs(HUD_KEEP) do if name:find(pat) then return true end end
+        end
+        state.gui_blocked = (state.gui_blocked or 0) + 1
+        return false
+    end)
+else
+    log.info("[" .. MOD .. "] re.on_pre_gui_draw_element missing: update REFramework to hide the HUD")
+end
+
+-- Leave the game as we found it when scripts are reloaded.
+re.on_script_reset(function()
+    show_all()
+    if state.applied_speed and state.applied_speed ~= 1.0 then pcall(app_call, "set_GlobalSpeed", 1.0) end
+end)
 
 ---------------------------------------------------------------- self-test (in-game API checks)
 local function near_eq(a, b, eps) return math.abs(a - b) <= (eps or 1e-3) end
@@ -316,6 +571,18 @@ local function self_test(request)
                 found[#found + 1] = e.type .. "=" .. (comp and tostring(comp:call("get_Enabled")) or "missing")
             end
             check("effects.found", true, table.concat(found, " "))
+            local params = {}
+            for _, tname in ipairs(PARAM_TYPES) do
+                local comp, t = param_comp(cam:call("get_GameObject"), tname)
+                if comp then
+                    params[#params + 1] = tname .. "=" .. #t.props
+                    r.param_props = r.param_props or {}
+                    local names = {}
+                    for i, p in ipairs(t.props) do names[i] = p.name end
+                    r.param_props[tname] = table.concat(names, " ")
+                end
+            end
+            check("params.found", #params > 0, table.concat(params, " "))
             local cy, cp = M.yaw_pitch(to_q(rot))
             r.camera = { fov = fov, pos = { pos.x, pos.y, pos.z }, yaw = cy, pitch = cp, near = n, far = f }
         end)
@@ -323,8 +590,39 @@ local function self_test(request)
     end
     local ok, spd = pcall(app_call, "get_GlobalSpeed")
     check("app.global_speed", ok and type(spd) == "number", tostring(spd))
-    r.runtime = { fx_disabled = state.fx_disabled, frames_applied = state.frames, restores = state.restores, errors = state.errors,
-        last_error = state.last_error, status = state.status, freecam = state.freecam }
+    check("hud.callback", hud_supported, "re.on_pre_gui_draw_element")
+    local sok, n = pcall(scan_characters)
+    local names = {}
+    for i = 1, math.min(10, #chars.list) do
+        local e = chars.list[i]
+        names[i] = string.format("%s@%.1fm/%d/fd%.2f", e.name, e.dist, #e.meshes, e.fd)
+    end
+    check("chars.scan", sok, sok and (n .. ": " .. table.concat(names, " ")) or tostring(n))
+    -- Optional round trip: hide the nearest object that has meshes, then show it again.
+    if request and request.hide_test then
+        local hok, detail = pcall(function()
+            for _, e in ipairs(chars.list) do
+                if not chars.hidden[e.key] then
+                    hide_char(e); enforce_hidden()
+                    local h, off = chars.hidden[e.key], 0
+                    for _, m in ipairs(h.meshes) do if m.c:call(m.h.get) == m.h.off then off = off + 1 end end
+                    local turned = 0
+                    for _ in pairs(h.off) do turned = turned + 1 end
+                    show_char(e.key)
+                    local back = 0
+                    for i, v in pairs(h.off) do if h.meshes[i].c:call(h.meshes[i].h.get) == v then back = back + 1 end end
+                    assert(off == #h.meshes and back == turned, string.format("off %d/%d restored %d/%d", off, #h.meshes, back, turned))
+                    return string.format("%s: %d meshes hidden and restored", e.name, #h.meshes)
+                end
+            end
+            return "nothing in range"
+        end)
+        check("chars.hide_roundtrip", hok, tostring(detail))
+    end
+    r.runtime = { fx_disabled = state.fx_disabled, params_applied = state.params_applied, frames_applied = state.frames, restores = state.restores, errors = state.errors,
+        last_error = state.last_error, status = state.status, freecam = state.freecam, hud_hidden = hud_hidden(),
+        gui_blocked = state.gui_blocked or 0, param_check = state.param_check, hidden_count = (function()
+            local n = 0; for _ in pairs(chars.hidden) do n = n + 1 end; return n end)() }
     json.dump_file(RESULT_FILE, r)
     log.info("[" .. MOD .. "] self-test " .. (r.pass and "PASS" or "FAIL"))
     return r
@@ -342,13 +640,36 @@ local function set_freecam(on)
     state.freecam = on
     state.free = nil
 end
+local function save_bookmark()
+    local f = state.free
+    if not f or #cfg.bookmarks >= MAX_BOOKMARKS then return end
+    local b = { name = "View " .. (#cfg.bookmarks + 1) }
+    for _, k in ipairs(POSE_KEYS) do b[k] = f[k] end
+    cfg.bookmarks[#cfg.bookmarks + 1] = b
+    dirty = true
+end
+local function goto_bookmark(b)
+    set_freecam(true)
+    state.free = {}
+    for _, k in ipairs(POSE_KEYS) do state.free[k] = b[k] end
+end
+local function toggle_nearest()
+    scan_characters()
+    if next(chars.hidden) then show_all(); return end
+    local i = M.pick_nearest(chars.list)
+    if i then hide_char(chars.list[i]) end
+end
 
 local frame_no, last_request_id, pending = 0, nil, nil
 re.on_frame(function()
     frame_no = frame_no + 1
     if pressed(VK.F6) then cfg.enabled = not cfg.enabled; dirty = true end
     if pressed(VK.F7) then set_freecam(not state.freecam) end
+    if pressed(VK.F8) then cfg.hide_hud = not cfg.hide_hud; dirty = true end
+    if pressed(VK.F9) then guarded(toggle_nearest)() end
+    if pressed(VK.F10) then state.paused = not state.paused end
     update_game_speed()
+    enforce_hidden()
 
     -- External test hook: a request file can override settings, then a report is written a few frames later.
     if frame_no % 30 == 0 and not pending then
@@ -357,6 +678,8 @@ re.on_frame(function()
             last_request_id = req.id
             if type(req.apply) == "table" then
                 for k, v in pairs(req.apply) do if DEFAULTS[k] ~= nil then cfg[k] = v end end
+                cfg.bookmarks = M.sanitize_bookmarks(cfg.bookmarks)
+                cfg.fx_params = M.sanitize_params(cfg.fx_params)
             end
             if req.freecam ~= nil then set_freecam(req.freecam) end
             pending = { req = req, at = frame_no + 60 }
@@ -377,6 +700,41 @@ local function sld(label, k, lo, hi, fmt)
 end
 local function reset_btn(label, keys)
     if imgui.button(label) then for _, k in ipairs(keys) do cfg[k] = DEFAULTS[k] end; dirty = true end
+end
+
+-- Shows the game's value until edited; an edited value is an override (marked *), applied while the mod is active.
+local function draw_params()
+    imgui.text("Overrides apply while the mod is enabled or the free camera is on.")
+    local cam = get_camera()
+    if not cam then imgui.text("No camera."); return end
+    local go = cam:call("get_GameObject")
+    for _, tname in ipairs(PARAM_TYPES) do
+        local comp, t = param_comp(go, tname)
+        if comp and #t.props > 0 then
+            local ov = cfg.fx_params[tname]
+            if imgui.tree_node(tname:sub(12) .. (ov and " *" or "") .. "###" .. tname) then -- ### keeps the ID stable
+                for _, p in ipairs(t.props) do
+                    local cur = ov and ov[p.name]
+                    if cur == nil then cur = p.get:call(comp) end
+                    local label = p.name .. ((ov and ov[p.name] ~= nil) and " *" or "") .. "###" .. tname .. p.name
+                    local c, v
+                    if p.kind == "bool" then c, v = imgui.checkbox(label, cur == true)
+                    else
+                        cur = tonumber(cur) or 0.0
+                        c, v = imgui.drag_float(label, cur, math.max(math.abs(cur) * 0.01, 0.001), -1e6, 1e6, "%.4f")
+                    end
+                    if c then
+                        cfg.fx_params[tname] = cfg.fx_params[tname] or {}
+                        cfg.fx_params[tname][p.name] = v
+                        ov = cfg.fx_params[tname]
+                        dirty = true
+                    end
+                end
+                if ov and imgui.button("Reset " .. tname:sub(12)) then cfg.fx_params[tname] = nil; dirty = true end
+                imgui.tree_pop()
+            end
+        end
+    end
 end
 
 re.on_draw_ui(function()
@@ -419,13 +777,54 @@ re.on_draw_ui(function()
         for _, e in ipairs(EFFECTS) do chk(e.label, e.key) end
         imgui.tree_pop()
     end
+    if imgui.tree_node("Render parameters") then draw_params() imgui.tree_pop() end
+    if imgui.tree_node("Hide HUD / characters") then
+        if not hud_supported then imgui.text("HUD hiding needs a newer REFramework (re.on_pre_gui_draw_element).") end
+        chk("Hide HUD (F8)", "hide_hud")
+        chk("Hide HUD while free camera is on", "freecam_hide_hud")
+        sld("Scan radius", "char_radius", 2, 200, "%.0f m")
+        if imgui.button("Scan nearby characters") then guarded(scan_characters)() end
+        imgui.same_line()
+        if imgui.button("Hide nearest (F9)") then guarded(toggle_nearest)() end
+        imgui.same_line()
+        if imgui.button("Show all") then show_all() end
+        for i, e in ipairs(chars.list) do
+            local hc, hv = imgui.checkbox(string.format("%s  %.1f m%s##char%d", e.name, e.dist, e.ahead and "" or " (behind)", i),
+                chars.hidden[e.key] ~= nil)
+            if hc then if hv then guarded(function() hide_char(e) end)() else show_char(e.key) end end
+        end
+        for k, h in pairs(chars.hidden) do
+            local listed = false
+            for _, e in ipairs(chars.list) do if e.key == k then listed = true end end
+            if not listed then imgui.text("hidden: " .. h.name) end
+        end
+        imgui.tree_pop()
+    end
     if imgui.tree_node("Free camera / time") then
         sld("Move speed", "free_speed", 0.5, 50, "%.1f m/s")
         sld("Turn speed", "free_turn", 10, 360, "%.0f deg/s")
         sld("Shift multiplier", "free_fast", 1, 20, "x%.1f")
         chk("Pause game while free camera is on", "freecam_freeze")
+        local pc, pv = imgui.checkbox("Pause game (F10)", state.paused); if pc then state.paused = pv end
         sld("Game speed", "game_speed", 0.0, 2.0, "x%.2f")
         imgui.text("Keys: I/K fwd/back  J/L left/right  U/O down/up  arrows look  Z/C roll  Shift fast  Ctrl slow")
+        imgui.tree_pop()
+    end
+    if imgui.tree_node("Saved views") then
+        if state.free and #cfg.bookmarks < MAX_BOOKMARKS then
+            if imgui.button("Save current free-camera view") then save_bookmark() end
+        elseif not state.free then
+            imgui.text("Turn on the free camera (F7) to save a view.")
+        end
+        local remove
+        for i, b in ipairs(cfg.bookmarks) do
+            if imgui.button("Go##bm" .. i) then goto_bookmark(b) end
+            imgui.same_line()
+            if imgui.button("Delete##bm" .. i) then remove = i end
+            imgui.same_line()
+            imgui.text(string.format("%s  (%.1f, %.1f, %.1f)", b.name, b.x, b.y, b.z))
+        end
+        if remove then table.remove(cfg.bookmarks, remove); dirty = true end
         imgui.tree_pop()
     end
     if imgui.tree_node("Advanced") then
@@ -438,7 +837,11 @@ re.on_draw_ui(function()
     end
     if imgui.button("Save") then save_cfg() end
     imgui.same_line()
-    if imgui.button("Reset all") then reset_cfg(); set_freecam(false); dirty = true end
+    if imgui.button("Reset all") then
+        local bm = cfg.bookmarks -- saved views survive a settings reset
+        reset_cfg(); cfg.bookmarks = bm
+        set_freecam(false); state.paused = false; show_all(); dirty = true
+    end
     imgui.tree_pop()
 end)
 
