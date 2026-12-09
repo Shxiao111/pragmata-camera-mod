@@ -1,5 +1,7 @@
 # PRAGMATA Camera Mod
 
+[English](README.md) | 简体中文
+
 PRAGMATA 的相机 / 拍照模式，基于 [REFramework](https://github.com/praydog/REFramework) 的 Lua 脚本。
 
 ## 安装
@@ -9,7 +11,7 @@ PRAGMATA 的相机 / 拍照模式，基于 [REFramework](https://github.com/pray
 
 ## 功能
 - 镜头：FOV（偏移 / 绝对值 / 焦距 mm，按全画幅换算）、光圈（f 值）、对焦距离；光圈和对焦需要在游戏图形设置里开启景深
-- 视角 FOV（偏移 / 绝对值）、相机位置与旋转偏移、荷兰角、近 / 远裁剪面
+- 相机位置与旋转偏移、荷兰角、近 / 远裁剪面
 - 自由相机，可暂停游戏、调游戏速度
 - 隐藏 HUD；自由相机下自动隐藏 HUD。如果某个菜单也跟着消失了，把它的名字模式加进脚本里的 `HUD_KEEP`
 - 隐藏角色：扫描附近带动画的对象，可逐个勾选隐藏，或一键隐藏最近的角色（通常是主角）
