@@ -1,18 +1,19 @@
 -- PRAGMATA Camera Mod (REFramework Lua)
 -- Open the REFramework menu (Insert) -> Script Generated UI -> "PRAGMATA Camera".
 -- Hotkeys: F6 toggle mod, F7 toggle free camera, F8 hide HUD, F9 hide nearest character / show all, F10 pause.
+-- Camera presets: in the viewfinder select PRESET and press Enter; PgUp/PgDn slot, F1 save, F2 load, F3 clear, Enter back.
 -- Free camera: I/K forward/back, J/L left/right, U/O down/up, mouse / arrow keys look, Z/C roll, Shift fast, Ctrl slow.
--- Photo overlay (viewfinder): shown in the free camera, F5 toggles it, hidden while F12 (Steam screenshot) is held; PgUp/PgDn select, mouse wheel or +/- adjust, Backspace reset.
+-- Photo overlay (viewfinder): shown in the free camera, F5 toggles it there, hidden while F12 (Steam screenshot) is held; PgUp/PgDn select, mouse wheel or +/- adjust, Backspace reset.
 
 local MOD = "PRAGMATA Camera"
 local CFG_FILE = "pragmata_camera_config.json"
 local REQUEST_FILE = "pragmata_camera_selftest_request.json"
 local RESULT_FILE = "pragmata_camera_selftest.json"
 
-local VK = { BACK = 0x08, SHIFT = 0x10, CTRL = 0x11, PRIOR = 0x21, NEXT = 0x22, LEFT = 0x25, UP = 0x26, RIGHT = 0x27, DOWN = 0x28,
+local VK = { BACK = 0x08, ENTER = 0x0D, SHIFT = 0x10, CTRL = 0x11, PRIOR = 0x21, NEXT = 0x22, LEFT = 0x25, UP = 0x26, RIGHT = 0x27, DOWN = 0x28,
     C = 0x43, I = 0x49, J = 0x4A, K = 0x4B, L = 0x4C, O = 0x4F, U = 0x55, Z = 0x5A,
-    F5 = 0x74, F6 = 0x75, F7 = 0x76, F8 = 0x77, F9 = 0x78, F10 = 0x79, F12 = 0x7B, PLUS = 0xBB, MINUS = 0xBD }
-local MAX_BOOKMARKS = 10
+    F1 = 0x70, F2 = 0x71, F3 = 0x72, F5 = 0x74, F6 = 0x75, F7 = 0x76, F8 = 0x77, F9 = 0x78, F10 = 0x79, F12 = 0x7B, PLUS = 0xBB, MINUS = 0xBD }
+local MAX_PRESETS = 10
 
 local DEFAULTS = {
     enabled = true,
@@ -40,7 +41,7 @@ local DEFAULTS = {
     hide_hud = false,        -- F8
     freecam_hide_hud = true, -- hide HUD automatically while free camera is on
     char_radius = 30.0,      -- metres around the game camera scanned for characters
-    bookmarks = {},          -- saved free-camera views: {x,y,z,yaw,pitch,roll}
+    presets = {},            -- saved camera parameters: { ["1"] = { focal_mm = 50, ..., fx_params = {...} } }, string keys keep it a JSON object
     fx_params = {},          -- render parameter overrides: { ["via.render.X"] = { Prop = value } }
     guide = 1,               -- index into M.GUIDES
     frame = 1,               -- index into M.FRAMES
@@ -155,26 +156,38 @@ function M.wheel_ticks(wd)
 end
 
 -- Config tables come from a user-editable file: keep only well-formed entries.
-local POSE_KEYS = { "x", "y", "z", "yaw", "pitch", "roll" }
-function M.valid_pose(b)
-    if type(b) ~= "table" then return false end
-    for _, k in ipairs(POSE_KEYS) do
-        if type(b[k]) ~= "number" or b[k] ~= b[k] then return false end -- b ~= b rejects NaN
-    end
-    return true
-end
-function M.sanitize_bookmarks(t)
+-- Camera parameters a preset stores (plus fx_params: aperture, focus, exposure and the other render overrides).
+local PRESET_KEYS = { "fov_mode", "focal_mm", "fov_offset", "fov_absolute", "offset_x", "offset_y", "offset_z", "pitch", "yaw", "roll",
+    "near_override", "near_clip", "far_override", "far_clip", "fx_dof", "fx_motion_blur", "fx_lens_flare", "fx_lens_distortion", "fx_fog" }
+function M.sanitize_presets(t)
     local out = {}
     if type(t) ~= "table" then return out end
-    for _, b in ipairs(t) do
-        if #out >= MAX_BOOKMARKS then break end
-        if M.valid_pose(b) then
-            local c = { name = type(b.name) == "string" and b.name or ("View " .. (#out + 1)) }
-            for _, k in ipairs(POSE_KEYS) do c[k] = b[k] end
-            out[#out + 1] = c
+    for i = 1, MAX_PRESETS do
+        local p = t[tostring(i)]
+        if type(p) == "table" then
+            local c = { fx_params = M.sanitize_params(p.fx_params) }
+            for _, k in ipairs(PRESET_KEYS) do
+                local v = p[k]
+                if type(v) == type(DEFAULTS[k]) and v == v then c[k] = v end -- v == v rejects NaN
+            end
+            out[tostring(i)] = c
         end
     end
     return out
+end
+-- One-line description of a preset for the slot list: "85mm f/2.0 3.50m EV+0.3".
+function M.preset_summary(p)
+    if not p then return "-" end
+    local fx, out = p.fx_params or {}, {}
+    if p.fov_mode == 3 then out[1] = string.format("%.0fmm", p.focal_mm)
+    elseif p.fov_mode == 2 then out[1] = string.format("%.0fmm", M.fov_to_focal(p.fov_absolute))
+    else out[1] = (p.fov_offset or 0) == 0 and "game FOV" or string.format("FOV%+.0f", p.fov_offset) end
+    local dof, tone = fx["via.render.DepthOfField"] or {}, fx["via.render.ToneMapping"] or {}
+    if dof.FNumber then out[#out + 1] = string.format("f/%.1f", dof.FNumber) end
+    if dof.FocusDistance then out[#out + 1] = string.format("%.2fm", dof.FocusDistance) end
+    if tone.EV then out[#out + 1] = string.format("EV%+.1f", tone.EV) end
+    if (p.roll or 0) ~= 0 then out[#out + 1] = string.format("roll%+.0f", p.roll) end
+    return table.concat(out, " ")
 end
 function M.sanitize_params(t)
     local out = {}
@@ -218,7 +231,7 @@ end
 local cfg = {}
 local function reset_cfg()
     for k, v in pairs(DEFAULTS) do cfg[k] = v end
-    cfg.bookmarks, cfg.fx_params = {}, {} -- fresh tables, never alias DEFAULTS
+    cfg.presets, cfg.fx_params = {}, {} -- fresh tables, never alias DEFAULTS
 end
 reset_cfg()
 do
@@ -228,7 +241,7 @@ do
             if DEFAULTS[k] ~= nil and type(v) == type(DEFAULTS[k]) then cfg[k] = v end
         end
     end
-    cfg.bookmarks = M.sanitize_bookmarks(cfg.bookmarks)
+    cfg.presets = M.sanitize_presets(cfg.presets)
     cfg.fx_params = M.sanitize_params(cfg.fx_params)
 end
 local dirty, last_save = false, 0
@@ -804,19 +817,7 @@ local function set_freecam(on)
     if on ~= state.freecam then state.overlay = on and 1 or 0 end -- the viewfinder belongs to the free camera
     state.freecam = on
     state.free = nil
-end
-local function save_bookmark()
-    local f = state.free
-    if not f or #cfg.bookmarks >= MAX_BOOKMARKS then return end
-    local b = { name = "View " .. (#cfg.bookmarks + 1) }
-    for _, k in ipairs(POSE_KEYS) do b[k] = f[k] end
-    cfg.bookmarks[#cfg.bookmarks + 1] = b
-    dirty = true
-end
-local function goto_bookmark(b)
-    set_freecam(true)
-    state.free = {}
-    for _, k in ipairs(POSE_KEYS) do state.free[k] = b[k] end
+    state.preset_menu = false
 end
 local function toggle_nearest()
     scan_characters()
@@ -825,7 +826,8 @@ local function toggle_nearest()
     if i then hide_char(chars.list[i]) end
 end
 
-local frame_no, last_request_id, pending = 0, nil, nil
+-- A request already on disk at load is a leftover from an earlier session: only requests written after this are run.
+local frame_no, last_request_id, pending = 0, (json.load_file(REQUEST_FILE) or {}).id, nil
 re.on_frame(function()
     frame_no = frame_no + 1
     if pressed(VK.F6) then cfg.enabled = not cfg.enabled; dirty = true end
@@ -849,7 +851,7 @@ re.on_frame(function()
             last_request_id = req.id
             if type(req.apply) == "table" then
                 for k, v in pairs(req.apply) do if DEFAULTS[k] ~= nil then cfg[k] = v end end
-                cfg.bookmarks = M.sanitize_bookmarks(cfg.bookmarks)
+                cfg.presets = M.sanitize_presets(cfg.presets)
                 cfg.fx_params = M.sanitize_params(cfg.fx_params)
             end
             if req.freecam ~= nil then set_freecam(req.freecam) end
@@ -957,6 +959,38 @@ local function cfg_item(label, k, kind, step, lo, hi, fmt, names)
 end
 local function frame_names() local t = {}; for i, f in ipairs(M.FRAMES) do t[i] = f[1] end; return t end
 local function roll_target() return state.freecam and state.free or nil end -- free camera has its own roll
+-- Camera presets. In the free camera the roll is the free camera's own (as in the viewfinder), not the game-camera offset.
+local toast_msg, toast_until = nil, 0
+local function toast(s) toast_msg, toast_until = s, os.clock() + 2; log.info("[" .. MOD .. "] " .. s) end
+local function save_preset(i)
+    local p = { fx_params = M.sanitize_params(cfg.fx_params) } -- sanitize doubles as a deep copy
+    for _, k in ipairs(PRESET_KEYS) do p[k] = cfg[k] end
+    local f = roll_target(); if f then p.roll = f.roll end
+    cfg.presets[tostring(i)] = p
+    dirty = true
+    toast("Camera preset " .. i .. " saved")
+end
+local function load_preset(i)
+    local p = cfg.presets[tostring(i)]
+    if not p then toast("Camera preset " .. i .. " is empty"); return end
+    local f = roll_target()
+    for _, k in ipairs(PRESET_KEYS) do
+        local v = p[k]
+        if v == nil then v = DEFAULTS[k] end
+        if k == "roll" and f then f.roll = v else cfg[k] = v end
+    end
+    cfg.fx_params = M.sanitize_params(p.fx_params)
+    dirty = true
+    toast("Camera preset " .. i .. " loaded" .. ((cfg.enabled or state.freecam) and "" or " (mod is off: F6 / F7)"))
+end
+
+local function clear_preset(i)
+    if not cfg.presets[tostring(i)] then toast("Camera preset " .. i .. " is empty"); return end
+    cfg.presets[tostring(i)] = nil
+    dirty = true
+    toast("Camera preset " .. i .. " cleared")
+end
+local function preset_count() local n = 0; for _ in pairs(cfg.presets) do n = n + 1 end; return n end
 local PANEL = {
     { label = "Focal length", kind = "mul", step = 1.05, lo = 10, hi = 400, fmt = "%.0fmm",
         get = function()
@@ -976,17 +1010,18 @@ local PANEL = {
     cfg_item("Game speed", "game_speed", "add", 0.05, 0, 2, "x%.2f"),
     cfg_item("Guide", "guide", "enum", nil, nil, nil, nil, M.GUIDES),
     cfg_item("Frame", "frame", "enum", nil, nil, nil, nil, frame_names()),
-    cfg_item("Depth of field", "fx_dof", "bool"),
-    cfg_item("Hide HUD", "hide_hud", "bool"),
     { label = "Pause", kind = "bool", get = function() return state.paused, state.paused end,
         set = function(v) state.paused = v end, reset = function() state.paused = false end },
+    -- Enter opens the preset list (handle_panel_keys); the wheel and Backspace do nothing here
+    { label = "Presets", kind = "menu", fmt = "%s", get = function() return preset_count() .. "/" .. MAX_PRESETS, false end },
 }
 -- Short names for the viewfinder; the first LENS_N items form the big readout row, the rest the settings row.
-local SHORT, LENS_N = { "FOCAL", "APERTURE", "FOCUS", "EV", "ROLL", "MOVE", "TIME", "GUIDE", "FRAME", "DOF", "HUD", "PAUSE" }, 5
+local SHORT, LENS_N = { "FOCAL", "APERTURE", "FOCUS", "EV", "ROLL", "MOVE", "TIME", "GUIDE", "FRAME", "PAUSE", "PRESET" }, 5
 for i, it in ipairs(PANEL) do it.short = SHORT[i] or it.label:upper() end
 state.overlay, state.sel = 0, 1 -- overlay: 0 off, 1 panel + guides, 2 guides only
+state.preset_menu, state.preset_sel = false, 1 -- preset list open in the viewfinder, selected slot
 -- Shot settings are per free-camera session: lens, exposure, roll, game speed and pause go back to the game's values on exit.
--- Move speed, guide, frame, DOF and HUD toggles are preferences and stay.
+-- Move speed, guide and frame are preferences and stay.
 local SESSION = { FOCAL = true, APERTURE = true, FOCUS = true, EV = true, ROLL = true, TIME = true, PAUSE = true }
 reset_photo_params = function() for _, it in ipairs(PANEL) do if SESSION[it.short] then it.reset() end end end
 -- While the panel reads the wheel and keys, the player's command checks (isDown*, isTrigger*, isRelease*) see nothing
@@ -1013,6 +1048,16 @@ local function value_text(it, v)
     return string.format(it.fmt, v)
 end
 local function handle_panel_keys()
+    local enter = pressed(VK.ENTER)
+    if state.preset_menu then
+        if pressed(VK.NEXT) then state.preset_sel = state.preset_sel % MAX_PRESETS + 1 end
+        if pressed(VK.PRIOR) then state.preset_sel = (state.preset_sel - 2) % MAX_PRESETS + 1 end
+        if pressed(VK.F1) then save_preset(state.preset_sel) end
+        if pressed(VK.F2) then load_preset(state.preset_sel) end
+        if pressed(VK.F3) then clear_preset(state.preset_sel) end
+        if enter then state.preset_menu = false end
+        return
+    end
     if pressed(VK.NEXT) then state.sel = state.sel % #PANEL + 1 end
     if pressed(VK.PRIOR) then state.sel = (state.sel - 2) % #PANEL + 1 end
     local dev = mouse_device()
@@ -1020,6 +1065,7 @@ local function handle_panel_keys()
     if pressed(VK.PLUS) then ticks = ticks + 1 end
     if pressed(VK.MINUS) then ticks = ticks - 1 end
     local it = PANEL[state.sel]
+    if it.kind == "menu" then state.preset_menu = enter; return end
     if pressed(VK.BACK) then it.reset(); return end
     if ticks == 0 then return end
     local v = it.get()
@@ -1077,7 +1123,9 @@ local function draw_viewfinder(x, y, fw, fh, h)
     if M.FRAMES[cfg.frame] and M.FRAMES[cfg.frame][2] then tags[#tags + 1] = { M.FRAMES[cfg.frame][1], DIM, small } end
     if not (cfg.enabled or state.freecam) then tags[#tags + 1] = { "MOD OFF - F6 / F7", RED, small } end
     run(tags, lx + sh, ty, S)
-    local hint = "F12 shutter   PgUp/Dn select   Wheel adjust   Bksp reset   F5 hide"
+    local hint = (state.preset_menu and "PgUp/Dn slot   F1 save   F2 load   F3 clear   Enter back")
+        or (PANEL[state.sel].kind == "menu" and "Enter presets   PgUp/Dn select   F5 hide")
+        or "F12 shutter   PgUp/Dn select   Wheel adjust   Bksp reset   F5 hide"
     text(hint, x + fw - inset - pad - text_w(hint, small), ty, DIM, small)
 
     -- bottom bar: big lens readout (label over value), settings chips below
@@ -1137,6 +1185,17 @@ local function draw_viewfinder(x, y, fw, fh, h)
         local px = dx + dw * M.dial_pos(e.it, e.v)
         rect(px - t, dy - S * 0.75, t * 2, S * 0.75 + t * 3, ACCENT)
     end
+
+    -- preset list on the left
+    if state.preset_menu then
+        local px, py, row = x + inset + pad * 2, y + fh * 0.18, sh * 1.6
+        text("PRESETS", px, py, WHITE, small)
+        for i = 1, MAX_PRESETS do
+            local p, sel = cfg.presets[tostring(i)], i == state.preset_sel
+            local ry = py + row * (i + 0.5)
+            text(string.format("%s%2d  %s", sel and ">" or " ", i, M.preset_summary(p)), px, ry, sel and ACCENT or (p and WHITE or DIM), small)
+        end
+    end
 end
 
 -- Black bars outside the chosen aspect ratio; returns the picture area. Also drawn during the shutter so screenshots get the crop.
@@ -1160,12 +1219,17 @@ local function draw_overlay()
     draw.line(cx - dx, cy - dy, cx + dx, cy + dy, math.abs(roll) < 0.5 and GREEN or WHITE)
     if state.overlay == 1 then draw_viewfinder(x, y, fw, fh, h) end
 end
+
 local guarded_draw, guarded_keys, guarded_masks = guarded(draw_overlay), guarded(handle_panel_keys), guarded(draw_masks)
 local shutter = 0 -- frames the overlay stays hidden after the screenshot key
 re.on_frame(function()
-    if pressed(VK.F5) then state.overlay = state.overlay > 0 and 0 or 1 end
+    if pressed(VK.F5) and state.freecam then state.overlay = state.overlay > 0 and 0 or 1 end -- the viewfinder belongs to the free camera
     -- Steam's F12 grabs the frame with our drawing in it: hide while held and a few frames after.
     if key(VK.F12) then shutter = 10 elseif shutter > 0 then shutter = shutter - 1 end
+    if shutter == 0 and os.clock() < toast_until then -- top centre, clear of the viewfinder's corner tags
+        local ds = imgui.get_display_size()
+        text(toast_msg, (ds.x - text_w(toast_msg)) / 2, ds.y * 0.12, WHITE)
+    end
     if state.overlay == 1 and not reframework:is_drawing_ui() then guarded_keys() end
     if state.overlay > 0 then if shutter == 0 then guarded_draw() else guarded_masks() end end
 end)
@@ -1229,7 +1293,7 @@ re.on_draw_ui(function()
         if oc then state.overlay = ov - 1 end
         local gc, gv = imgui.combo("Guide", cfg.guide, M.GUIDES); if gc then cfg.guide = gv; dirty = true end
         local fc, fv = imgui.combo("Frame", cfg.frame, frame_names()); if fc then cfg.frame = fv; dirty = true end
-        imgui.text("Shown in the free camera, F5 toggles it, hidden while F12 is held. PgUp/PgDn select, mouse wheel or +/- adjust")
+        imgui.text("Shown in the free camera, F5 toggles it there, hidden while F12 is held. PgUp/PgDn select, mouse wheel or +/- adjust")
         imgui.text("(hold Shift x5, Ctrl x0.2), Backspace resets the selected item to the game's value.")
         imgui.tree_pop()
     end
@@ -1272,21 +1336,18 @@ re.on_draw_ui(function()
         imgui.text("Keys: I/K fwd/back  J/L left/right  U/O down/up  mouse/arrows look  Z/C roll  Shift fast  Ctrl slow")
         imgui.tree_pop()
     end
-    if imgui.tree_node("Saved views") then
-        if state.free and #cfg.bookmarks < MAX_BOOKMARKS then
-            if imgui.button("Save current free-camera view") then save_bookmark() end
-        elseif not state.free then
-            imgui.text("Turn on the free camera (F7) to save a view.")
+    if imgui.tree_node("Camera presets") then
+        imgui.text("Saves lens, aperture / focus, exposure, offsets, roll, clip planes, post effects and render parameters.")
+        imgui.text("In the viewfinder: select PRESET, Enter opens the list. PgUp/PgDn slot, F1 save, F2 load, F3 clear, Enter back.")
+        for i = 1, MAX_PRESETS do
+            local has = cfg.presets[tostring(i)] ~= nil
+            if imgui.button("Save##preset" .. i) then save_preset(i) end
+            if has then
+                imgui.same_line(); if imgui.button("Load##preset" .. i) then load_preset(i) end
+                imgui.same_line(); if imgui.button("Delete##preset" .. i) then clear_preset(i) end
+            end
+            imgui.same_line(); imgui.text("Preset " .. i .. "  " .. M.preset_summary(cfg.presets[tostring(i)]))
         end
-        local remove
-        for i, b in ipairs(cfg.bookmarks) do
-            if imgui.button("Go##bm" .. i) then goto_bookmark(b) end
-            imgui.same_line()
-            if imgui.button("Delete##bm" .. i) then remove = i end
-            imgui.same_line()
-            imgui.text(string.format("%s  (%.1f, %.1f, %.1f)", b.name, b.x, b.y, b.z))
-        end
-        if remove then table.remove(cfg.bookmarks, remove); dirty = true end
         imgui.tree_pop()
     end
     if imgui.tree_node("Advanced") then
@@ -1300,8 +1361,8 @@ re.on_draw_ui(function()
     if imgui.button("Save") then save_cfg() end
     imgui.same_line()
     if imgui.button("Reset all") then
-        local bm = cfg.bookmarks -- saved views survive a settings reset
-        reset_cfg(); cfg.bookmarks = bm
+        local presets = cfg.presets -- presets survive a settings reset
+        reset_cfg(); cfg.presets = presets
         set_freecam(false); state.paused = false; show_all(); dirty = true
     end
     imgui.tree_pop()

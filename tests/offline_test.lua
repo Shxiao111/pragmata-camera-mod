@@ -119,14 +119,19 @@ end
 local KNOWN = { ["via.render.Mesh"] = 1, ["via.motion.Motion"] = 1, ["via.render.Fog"] = 1, ["via.render.DepthOfField"] = 1,
     ["via.render.MotionBlur"] = 1 }
 local saved_cfg, selftest
+local request_file = { id = 1, overlay = 1 } -- leftover from an earlier session
 local config_file = { enabled = true, fx_fog = false, fx_params = { ["via.render.DepthOfField"] = { FocusDistance = 5.0 },
-    ["app.Bad"] = { X = 1 } }, bookmarks = { { x = 1, y = 2, z = 3, yaw = 0, pitch = 0, roll = 0 }, { x = 0 / 0 } } }
+    ["app.Bad"] = { X = 1 } }, presets = { ["1"] = { fov_mode = 3, focal_mm = 85, fov_offset = "bad",
+    fx_params = { ["via.render.DepthOfField"] = { FocusDistance = 7.0 } } }, ["12"] = { focal_mm = 20 } } }
 local keys_down = {}
 local hook_of = {}
 local imgui_click = {}
 
 json = {
-    load_file = function(f) if f == "pragmata_camera_config.json" then return config_file end end,
+    load_file = function(f)
+        if f == "pragmata_camera_config.json" then return config_file end
+        if f == "pragmata_camera_selftest_request.json" then return request_file end
+    end,
     dump_file = function(f, t) if f == "pragmata_camera_config.json" then saved_cfg = t else selftest = t end end,
 }
 log = { info = function() end }
@@ -209,12 +214,14 @@ local M = dofile(SCRIPT)
 -- pure helpers
 local y, p = M.yaw_pitch(M.qeuler(30, -20, 10))
 check("yaw_pitch", near(y, 30) and near(p, -20), y .. " " .. p)
-local bms = M.sanitize_bookmarks({ { x = 1, y = 2, z = 3, yaw = 4, pitch = 5, roll = 6 }, { x = 0 / 0, y = 0, z = 0, yaw = 0, pitch = 0, roll = 0 }, "x", {} })
-check("bookmarks.sanitize", #bms == 1 and bms[1].name == "View 1" and bms[1].roll == 6)
-local many = {}
-for i = 1, 15 do many[i] = { x = i, y = 0, z = 0, yaw = 0, pitch = 0, roll = 0 } end
-check("bookmarks.cap", #M.sanitize_bookmarks(many) == 10)
-check("bookmarks.nontable", #M.sanitize_bookmarks(nil) == 0)
+local ps = M.sanitize_presets({ ["2"] = { focal_mm = 50, roll = 0 / 0, fx_dof = "yes", fx_fog = false, fx_params = { ["app.X"] = { A = 1 } } },
+    ["11"] = { focal_mm = 50 }, ["3"] = "x", [1] = { focal_mm = 50 } })
+check("presets.sanitize", ps["2"].focal_mm == 50 and ps["2"].roll == nil and ps["2"].fx_dof == nil and ps["2"].fx_fog == false
+    and next(ps["2"].fx_params) == nil and ps["11"] == nil and ps["3"] == nil and ps["1"] == nil)
+check("presets.nontable", next(M.sanitize_presets(nil)) == nil)
+check("presets.summary", M.preset_summary({ fov_mode = 3, focal_mm = 85, roll = 0,
+    fx_params = { ["via.render.DepthOfField"] = { FNumber = 2, FocusDistance = 3.5 }, ["via.render.ToneMapping"] = { EV = 0.3 } } }) == "85mm f/2.0 3.50m EV+0.3"
+    and M.preset_summary({ fov_mode = 1, fov_offset = 0, roll = 5 }) == "game FOV roll+5" and M.preset_summary(nil) == "-")
 local sp = M.sanitize_params({ ["via.render.Fog"] = { A = 1, B = "x", C = true, D = 0 / 0 }, ["app.X"] = { A = 1 }, ["via.render.Empty"] = {} })
 check("params.sanitize", sp["via.render.Fog"].A == 1 and sp["via.render.Fog"].C == true and sp["via.render.Fog"].B == nil
     and sp["via.render.Fog"].D == nil and sp["app.X"] == nil and sp["via.render.Empty"] == nil)
@@ -227,6 +234,11 @@ check("pick_nearest", M.pick_nearest({ { dist = 0.1, ahead = true }, { dist = 2,
 check("focal.50mm", math.abs(M.focal_to_fov(50) - 26.99) < 0.01 and near(M.fov_to_focal(M.focal_to_fov(85)), 85))
 check("focal.mode", near(M.fov(60, { fov_mode = 3, focal_mm = 50 }), M.focal_to_fov(50)))
 check("pick_nearest.none", M.pick_nearest({ { dist = 2, ahead = false } }) == nil)
+
+-- a request file left from an earlier session must not open the viewfinder at startup
+for _ = 1, 31 do frame() end
+check("request.leftover_ignored", #drawn.text == 0, #drawn.text)
+request_file = nil
 
 -- frame cycle: overrides during render, game values restored after
 local d = frame()
@@ -292,15 +304,13 @@ ui_open = true
 local y2 = mouse_frame(100, 0)
 ui_open = false
 check("mouse.ignored_with_menu", near(y2, y1), y2)
-imgui_click["Save current free-camera view"] = true
 ui_cb()
 save_cb()
-check("bookmark.saved", saved_cfg and #saved_cfg.bookmarks == 2, saved_cfg and #saved_cfg.bookmarks)
-check("bookmark.loaded_from_file", saved_cfg.bookmarks[1].x == 1)
+check("presets.loaded_from_file", saved_cfg.presets["1"].focal_mm == 85 and saved_cfg.presets["1"].fov_offset == nil
+    and saved_cfg.presets["12"] == nil)
 check("params.bad_type_dropped", saved_cfg.fx_params["app.Bad"] == nil)
 press(0x76) -- freecam off
-imgui_click["Go##bm1"] = true
-ui_cb()
+press(0x76) -- and on again
 local n0 = #drawn.text
 frame()
 check("overlay.opens_with_freecam", #drawn.text > n0)
@@ -318,8 +328,6 @@ check("input.passes_without_wheel", hook_of.isTriggerWeapon(true) == true)
 mouse.wheel = 120
 check("input.blocked_with_panel", hook_of.isTriggerWeapon(true) ~= true and hook_of.isInhibit == nil)
 mouse.wheel = 0
-d = frame()
-check("bookmark.goto", d.z == 3, d.z)
 press(0x76) -- freecam off closes the viewfinder
 for _ = 1, 12 do frame() end
 n0 = #drawn.text
@@ -360,6 +368,9 @@ local function wheel(v) mouse.wheel = v; frame(); mouse.wheel = 0 end
 wheel(120)
 save_cb()
 check("overlay.off_ignores_wheel", saved_cfg.fx_params[DOF_T] == nil)
+local n_gc = #drawn.text
+press(0x74) -- F5 outside the free camera: nothing
+check("overlay.f5_needs_freecam", #drawn.text == n_gc)
 press(0x76) -- F7: free camera opens the viewfinder
 local shown = table.concat(drawn.text, "\n")
 check("overlay.panel_drawn", shown:find("\nf/4.0\n", 1, true) ~= nil and shown:find("APERTURE", 1, true) ~= nil and drawn.line > 0, shown)
@@ -390,6 +401,38 @@ press(0x78) -- hide player again
 reset_cb()
 check("reset.shows_chars", body_mesh.enabled == true)
 check("reset.speed", app.speed == 1.0)
+
+-- camera presets: PRESET + Enter opens the list; PgUp/PgDn slot, F1 save, F2 load, F3 clear, Enter back
+local function drawn_since(n, str) for i = n + 1, #drawn.text do if drawn.text[i] == str then return true end end return false end
+press(0x76) -- F7: viewfinder on
+local n_p = #drawn.text
+press(0x71) -- F2 outside the list: nothing
+check("presets.f_key_needs_list", not drawn_since(n_p, "Camera preset 1 loaded"))
+press(0x21); press(0x21) -- Aperture -> Focal -> wraps to PRESET
+press(0x0D) -- Enter: list open
+check("presets.list_drawn", drawn_since(#drawn.text - 40, "> 1  85mm 7.00m") and drawn_since(#drawn.text - 40, "  2  -"))
+n_p = #drawn.text
+press(0x71) -- F2: load slot 1
+d = frame()
+check("presets.load_applies", near(d.fov, M.focal_to_fov(85)) and d.focus == 7.0, d.fov .. " " .. tostring(d.focus))
+check("presets.toast", drawn_since(n_p, "Camera preset 1 loaded"))
+press(0x22) -- slot 2
+press(0x70) -- F1: save
+save_cb()
+check("presets.save", saved_cfg.presets["2"].focal_mm == 85 and saved_cfg.presets["2"].fov_mode == 3
+    and saved_cfg.presets["2"].fx_params["via.render.DepthOfField"].FocusDistance == 7.0)
+press(0x22) -- slot 3
+press(0x71) -- F2: empty
+d = frame()
+check("presets.empty_slot", near(d.fov, M.focal_to_fov(85)))
+press(0x21) -- slot 2
+press(0x72) -- F3: clear
+save_cb()
+check("presets.clear", saved_cfg.presets["2"] == nil and saved_cfg.presets["1"] ~= nil)
+press(0x0D) -- Enter: back to the main panel, F keys do nothing again
+n_p = #drawn.text
+press(0x71)
+check("presets.list_closed", not drawn_since(n_p, "Camera preset 1 loaded") and not drawn_since(n_p, "PRESETS"))
 
 print(string.format("%d/%d checks passed", count - fails, count))
 if fails > 0 then os.exit(1) end
