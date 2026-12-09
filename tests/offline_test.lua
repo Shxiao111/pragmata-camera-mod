@@ -60,7 +60,7 @@ local camera = component(cam_go, "via.Camera", {
 camera.fov = 60
 local fog = component(cam_go, "via.render.Fog")
 local dof = component(cam_go, "via.render.DepthOfField")
-dof.vals.FocusDistance, dof.vals.Enabled, dof.vals.NearBlur = 2.0, true, true
+dof.vals.FocusDistance, dof.vals.Enabled, dof.vals.NearBlur, dof.vals.FNumber = 2.0, true, true, 4.0
 
 -- Player 3 m ahead (motion on root and on a child: must dedupe), NPC 5 m behind, far NPC out of radius.
 local pl_tr = transform({ x = 0, y = 0, z = -3 })
@@ -96,15 +96,16 @@ local function prop_methods(list) -- list of {name, ret, has_setter}
     ms[#ms + 1] = method("get_Mode", 0, "System.Int32", function() return 0 end) -- ints are skipped
     return ms
 end
-local hooks, entries, pre_entries, gui_cb, frame_cb, ui_cb, reset_cb, save_cb = {}, {}, {}, nil, nil, nil, nil, nil
+local hooks, entries, pre_entries, gui_cb, frame_cbs, ui_cb, reset_cb, save_cb = {}, {}, {}, nil, {}, nil, nil, nil
 local app = { speed = 1.0 }
 local TYPES = {
-    ["via.render.DepthOfField"] = prop_methods({ { "FocusDistance", "System.Single", true }, { "Enabled", "System.Boolean", true },
+    ["via.render.DepthOfField"] = prop_methods({ { "FocusDistance", "System.Single", true }, { "FNumber", "System.Single", true }, { "Enabled", "System.Boolean", true },
         { "NearBlur", "System.Boolean", true }, { "ReadOnly", "System.Single", false } }),
     ["via.render.Fog"] = prop_methods({}),
     ["via.render.Mesh"] = { method("set_Enabled", 1, "System.Void", function() end) },
     ["via.render.Strands"] = { method("set_Opacity", 1, "System.Void", function() end) },
     ["app.CameraBlender"] = { method("lateUpdate", 0, "System.Void", function() end) },
+    ["app.PlayerCommandUpdater"] = { method("isTriggerWeapon", 1, "System.Boolean", function() end), method("isInhibit", 1, "System.Boolean", function() end) },
 }
 local function typedef(name)
     local ms = TYPES[name]
@@ -121,6 +122,7 @@ local saved_cfg, selftest
 local config_file = { enabled = true, fx_fog = false, fx_params = { ["via.render.DepthOfField"] = { FocusDistance = 5.0 },
     ["app.Bad"] = { X = 1 } }, bookmarks = { { x = 1, y = 2, z = 3, yaw = 0, pitch = 0, roll = 0 }, { x = 0 / 0 } } }
 local keys_down = {}
+local hook_of = {}
 local imgui_click = {}
 
 json = {
@@ -128,7 +130,13 @@ json = {
     dump_file = function(f, t) if f == "pragmata_camera_config.json" then saved_cfg = t else selftest = t end end,
 }
 log = { info = function() end }
-reframework = { is_key_down = function(_, vk) return keys_down[vk] == true end }
+local ui_open = false
+reframework = { is_key_down = function(_, vk) return keys_down[vk] == true end, is_drawing_ui = function() return ui_open end }
+local mouse = obj({ dx = 0, dy = 0, wheel = 0 }, { get_DeltaPosition = function(s) return { x = s.dx, y = s.dy } end,
+    get_WheelDelta = function(s) return s.wheel end })
+function mouse:get_type_definition() return { get_full_name = function() return "via.hid.MouseDeviceWin" end,
+    get_name = function() return "MouseDeviceWin" end, get_parent_type = function() end,
+    get_methods = function() return { method("get_DeltaPosition", 0, "via.Point", function() end) } end } end
 Vector3f = { new = function(x, y, z) return { x = x, y = y, z = z } end }
 Quaternion = { new = function(w, x, y, z) return { w = w, x = x, y = y, z = z } end }
 local scene = obj({}, { ["findComponents(System.Type)"] = function(_, t)
@@ -138,7 +146,7 @@ end })
 sdk = {
     get_primary_camera = function() return camera end,
     find_type_definition = function(n)
-        if n == "via.Application" or n == "via.SceneManager" then return {} end
+        if n == "via.Application" or n == "via.SceneManager" or n == "via.hid.Mouse" then return {} end
         return typedef(n)
     end,
     typeof = function(n) return (KNOWN[n] or TYPES[n]) and n or nil end,
@@ -147,14 +155,16 @@ sdk = {
         if o == "via.SceneManager" and name == "get_CurrentScene" then return scene end
         if name == "set_GlobalSpeed" then app.speed = v return end
         if name == "get_GlobalSpeed" then return app.speed end
+        if name == "get_Device" then return mouse end
     end,
-    hook = function(m, pre, post) hooks[#hooks + 1] = post end,
+    hook = function(m, pre, post) hooks[#hooks + 1] = post; hook_of[m.get_name()] = post end,
+    to_ptr = function(v) return { ptr = v } end,
 }
 re = {
     on_pre_application_entry = function(n, f) pre_entries[n] = pre_entries[n] or {}; table.insert(pre_entries[n], f) end,
     on_application_entry = function(n, f) entries[n] = entries[n] or {}; table.insert(entries[n], f) end,
     on_pre_gui_draw_element = function(f) gui_cb = f end,
-    on_frame = function(f) frame_cb = f end,
+    on_frame = function(f) frame_cbs[#frame_cbs + 1] = f end,
     on_draw_ui = function(f) ui_cb = f end,
     on_config_save = function(f) save_cb = f end,
     on_script_reset = function(f) reset_cb = f end,
@@ -164,6 +174,15 @@ imgui = {
     checkbox = function(_, v) return false, v end, slider_float = function(_, v) return false, v end,
     drag_float = function(_, v) return false, v end, combo = function(_, v) return false, v end,
     button = function(label) if imgui_click[label] then imgui_click[label] = nil return true end return false end,
+    get_display_size = function() return { x = 1920, y = 1080 } end,
+    load_font = function(_, size) return size end, push_font = function() end, pop_font = function() end,
+    calc_text_size = function(t) return { x = #t * 8, y = 16 } end,
+}
+local drawn = { line = 0, filled_rect = 0, text = {} }
+draw = {
+    line = function() drawn.line = drawn.line + 1 end,
+    filled_rect = function() drawn.filled_rect = drawn.filled_rect + 1 end,
+    text = function(t) drawn.text[#drawn.text + 1] = t end,
 }
 
 ---------------------------------------------------------------- helpers
@@ -175,7 +194,7 @@ end
 local function near(a, b) return math.abs(a - b) < 1e-4 end
 local function run_all(list) for _, f in ipairs(list or {}) do f() end end
 local function frame()
-    frame_cb()
+    run_all(frame_cbs)
     hooks[1]()                               -- app.CameraBlender.lateUpdate post-hook (apply)
     run_all(pre_entries.BeginRendering)
     local during = { fog = fog.enabled, focus = dof.vals.FocusDistance, fov = camera.fov, z = cam_tr.pos.z }
@@ -205,6 +224,8 @@ local pl = M.prop_list({ { name = "get_B", nparams = 0, ret = "System.Single" },
     function(n) return n ~= "set_E" end)
 check("prop_list", #pl == 2 and pl[1].name == "A" and pl[1].kind == "bool" and pl[2].name == "B" and pl[2].kind == "float")
 check("pick_nearest", M.pick_nearest({ { dist = 0.1, ahead = true }, { dist = 2, ahead = false }, { dist = 3, ahead = true } }) == 3)
+check("focal.50mm", math.abs(M.focal_to_fov(50) - 26.99) < 0.01 and near(M.fov_to_focal(M.focal_to_fov(85)), 85))
+check("focal.mode", near(M.fov(60, { fov_mode = 3, focal_mm = 50 }), M.focal_to_fov(50)))
 check("pick_nearest.none", M.pick_nearest({ { dist = 2, ahead = false } }) == nil)
 
 -- frame cycle: overrides during render, game values restored after
@@ -255,6 +276,22 @@ check("freecam.hud_hidden", gui_cb({}, {}) == false)
 keys_down[0x49] = true -- I: forward
 for _ = 1, 5 do frame() end
 keys_down[0x49] = nil
+-- mouse look: right/down turns right/down; ignored while the REFramework menu is open
+local function view_yaw_pitch() return M.yaw_pitch(cam_tr.rot) end
+cam_tr.rot = { w = 1, x = 0, y = 0, z = 0 }
+local function mouse_frame(dx, dy)
+    mouse.dx, mouse.dy = dx, dy
+    hooks[1](); local yw, pt = view_yaw_pitch(); run_all(entries.EndRendering)
+    mouse.dx, mouse.dy = 0, 0
+    return yw, pt
+end
+local y0, p0 = mouse_frame(0, 0)
+local y1, p1 = mouse_frame(100, 50)
+check("mouse.look", near(y1, y0 - 10) and near(p1, p0 - 5), string.format("%.2f %.2f -> %.2f %.2f", y0, p0, y1, p1))
+ui_open = true
+local y2 = mouse_frame(100, 0)
+ui_open = false
+check("mouse.ignored_with_menu", near(y2, y1), y2)
 imgui_click["Save current free-camera view"] = true
 ui_cb()
 save_cb()
@@ -264,8 +301,32 @@ check("params.bad_type_dropped", saved_cfg.fx_params["app.Bad"] == nil)
 press(0x76) -- freecam off
 imgui_click["Go##bm1"] = true
 ui_cb()
+local n0 = #drawn.text
+frame()
+check("overlay.opens_with_freecam", #drawn.text > n0)
+keys_down[0x7B] = true -- F12 held: Steam screenshot
+n0 = #drawn.text
+frame()
+keys_down[0x7B] = nil
+check("overlay.hidden_for_shutter", #drawn.text == n0)
+press(0x22) -- PgDn -> Aperture: change it inside the free camera, it must be gone after leaving
+mouse.wheel = 120; frame(); mouse.wheel = 0
+save_cb()
+check("session.aperture_set", saved_cfg.fx_params["via.render.DepthOfField"].FNumber ~= nil)
+press(0x21) -- PgUp back to Focal
+check("input.passes_without_wheel", hook_of.isTriggerWeapon(true) == true)
+mouse.wheel = 120
+check("input.blocked_with_panel", hook_of.isTriggerWeapon(true) ~= true and hook_of.isInhibit == nil)
+mouse.wheel = 0
 d = frame()
 check("bookmark.goto", d.z == 3, d.z)
+press(0x76) -- freecam off closes the viewfinder
+for _ = 1, 12 do frame() end
+n0 = #drawn.text
+frame()
+check("overlay.closes_with_freecam", #drawn.text == n0)
+save_cb()
+check("session.reset_on_exit", saved_cfg.fx_params["via.render.DepthOfField"] == nil) -- aperture and focus back to the game's
 check("camera.restored_after_freecam", cam_tr.pos.z == 0)
 
 -- in-game self-test runs against the fake engine
@@ -274,6 +335,53 @@ ui_cb()
 local failed = {}
 for _, c in ipairs(selftest and selftest.checks or {}) do if not c.ok then failed[#failed + 1] = c.name .. ":" .. tostring(c.detail) end end
 check("selftest.pass", selftest and selftest.pass, table.concat(failed, " "))
+
+-- photo overlay: pure helpers
+local fx, fy, fw, fh = M.frame_rect(1920, 1080, 2.39)
+check("frame.letterbox", fx == 0 and fw == 1920 and near(fh, 1920 / 2.39) and near(fy, (1080 - fh) / 2))
+fx, fy, fw, fh = M.frame_rect(1920, 1080, 9 / 16)
+check("frame.pillarbox", fy == 0 and fh == 1080 and near(fw, 607.5) and near(fx, (1920 - 607.5) / 2))
+check("frame.off", select(3, M.frame_rect(1920, 1080, nil)) == 1920)
+local gl = M.guide_lines(2, 0, 0, 900, 600)
+check("guide.thirds", #gl == 4 and near(gl[1][1], 300) and near(gl[2][2], 200), #gl)
+check("guide.golden", #M.guide_lines(3, 0, 0, 100, 100) == 4 and near(M.guide_lines(3, 0, 0, 100, 100)[1][1], 38.1966))
+check("guide.counts", #M.guide_lines(1, 0, 0, 1, 1) == 0 and #M.guide_lines(4, 0, 0, 1, 1) == 2 and #M.guide_lines(6, 0, 0, 1, 1) == 6)
+check("step.mul_clamp", M.step_value({ kind = "mul", step = 2, lo = 1, hi = 10 }, 8, 1) == 10 and M.step_value({ kind = "mul", step = 2, lo = 1, hi = 10 }, 0, 1) == 2)
+check("step.add", near(M.step_value({ kind = "add", step = 0.1, lo = -1, hi = 1 }, 0, -3), -0.3))
+check("step.enum_wraps", M.step_value({ kind = "enum", n = 6 }, 6, 1) == 1 and M.step_value({ kind = "enum", n = 6 }, 1, -0.2) == 6)
+check("step.bool", M.step_value({ kind = "bool" }, false, 1) == true)
+check("dial.pos", near(M.dial_pos({ kind = "mul", lo = 1, hi = 100 }, 10), 0.5) and M.dial_pos({ kind = "add", lo = -10, hi = 10 }, 20) == 1
+    and M.dial_pos({ kind = "mul", lo = 1, hi = 100 }, 0) == 0)
+check("wheel.ticks", M.wheel_ticks(120) == 1 and M.wheel_ticks(-240) == -2 and M.wheel_ticks(1) == 1 and M.wheel_ticks(0) == 0 and M.wheel_ticks(nil) == 0)
+
+-- photo overlay: the free camera shows the panel, PgDn selects Aperture, wheel steps 1/3 stop, Backspace resets
+local DOF_T = "via.render.DepthOfField"
+local function wheel(v) mouse.wheel = v; frame(); mouse.wheel = 0 end
+wheel(120)
+save_cb()
+check("overlay.off_ignores_wheel", saved_cfg.fx_params[DOF_T] == nil)
+press(0x76) -- F7: free camera opens the viewfinder
+local shown = table.concat(drawn.text, "\n")
+check("overlay.panel_drawn", shown:find("\nf/4.0\n", 1, true) ~= nil and shown:find("APERTURE", 1, true) ~= nil and drawn.line > 0, shown)
+press(0x22) -- PgDn -> Aperture
+wheel(120)
+save_cb()
+check("overlay.wheel_aperture", near(saved_cfg.fx_params[DOF_T].FNumber, 4 * 2 ^ (1 / 6)), saved_cfg.fx_params[DOF_T].FNumber)
+press(0x08) -- Backspace
+save_cb()
+check("overlay.reset", saved_cfg.fx_params[DOF_T] == nil)
+press(0x74) -- F5 hides the viewfinder
+local n_f5 = #drawn.text
+frame()
+check("overlay.f5_hides", #drawn.text == n_f5)
+press(0x74) -- F5 shows it again
+press(0x76) -- leaving the free camera closes it
+local n_text = #drawn.text
+frame()
+check("overlay.off", #drawn.text == n_text)
+mouse.wheel = 120
+check("input.free_without_panel", hook_of.isTriggerWeapon(true) == true)
+mouse.wheel = 0
 
 -- pause and script reset
 press(0x79) -- F10

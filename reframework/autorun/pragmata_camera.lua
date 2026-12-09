@@ -1,21 +1,23 @@
 -- PRAGMATA Camera Mod (REFramework Lua)
 -- Open the REFramework menu (Insert) -> Script Generated UI -> "PRAGMATA Camera".
 -- Hotkeys: F6 toggle mod, F7 toggle free camera, F8 hide HUD, F9 hide nearest character / show all, F10 pause.
--- Free camera: I/K forward/back, J/L left/right, U/O down/up, arrow keys look, Z/C roll, Shift fast, Ctrl slow.
+-- Free camera: I/K forward/back, J/L left/right, U/O down/up, mouse / arrow keys look, Z/C roll, Shift fast, Ctrl slow.
+-- Photo overlay (viewfinder): shown in the free camera, F5 toggles it, hidden while F12 (Steam screenshot) is held; PgUp/PgDn select, mouse wheel or +/- adjust, Backspace reset.
 
 local MOD = "PRAGMATA Camera"
 local CFG_FILE = "pragmata_camera_config.json"
 local REQUEST_FILE = "pragmata_camera_selftest_request.json"
 local RESULT_FILE = "pragmata_camera_selftest.json"
 
-local VK = { SHIFT = 0x10, CTRL = 0x11, LEFT = 0x25, UP = 0x26, RIGHT = 0x27, DOWN = 0x28,
+local VK = { BACK = 0x08, SHIFT = 0x10, CTRL = 0x11, PRIOR = 0x21, NEXT = 0x22, LEFT = 0x25, UP = 0x26, RIGHT = 0x27, DOWN = 0x28,
     C = 0x43, I = 0x49, J = 0x4A, K = 0x4B, L = 0x4C, O = 0x4F, U = 0x55, Z = 0x5A,
-    F6 = 0x75, F7 = 0x76, F8 = 0x77, F9 = 0x78, F10 = 0x79 }
+    F5 = 0x74, F6 = 0x75, F7 = 0x76, F8 = 0x77, F9 = 0x78, F10 = 0x79, F12 = 0x7B, PLUS = 0xBB, MINUS = 0xBD }
 local MAX_BOOKMARKS = 10
 
 local DEFAULTS = {
     enabled = true,
-    fov_mode = 1,            -- 1 = add offset to game FOV, 2 = absolute FOV
+    fov_mode = 1,            -- 1 = add offset to game FOV, 2 = absolute FOV, 3 = focal length
+    focal_mm = 35.0,
     fov_offset = 0.0,
     fov_absolute = 70.0,
     offset_x = 0.0,          -- metres, camera-local: right
@@ -29,6 +31,9 @@ local DEFAULTS = {
     free_speed = 5.0,        -- m/s
     free_turn = 90.0,        -- deg/s
     free_fast = 4.0,
+    mouse_look = true,       -- free camera follows the mouse (paused while the REFramework menu is open)
+    mouse_sens = 0.1,        -- degrees per mouse unit
+    mouse_invert_y = false,
     restore_after_render = true, -- undo our changes after each frame so the game's camera logic never sees them
     apply_entry = 1,         -- index into ENTRIES below
     fx_dof = true, fx_motion_blur = true, fx_lens_flare = true, fx_lens_distortion = true, fx_fog = true,
@@ -37,6 +42,8 @@ local DEFAULTS = {
     char_radius = 30.0,      -- metres around the game camera scanned for characters
     bookmarks = {},          -- saved free-camera views: {x,y,z,yaw,pitch,roll}
     fx_params = {},          -- render parameter overrides: { ["via.render.X"] = { Prop = value } }
+    guide = 1,               -- index into M.GUIDES
+    frame = 1,               -- index into M.FRAMES
 }
 
 -- Camera components probed for the parameter editor (missing types are skipped).
@@ -90,10 +97,63 @@ function M.yaw_pitch(q)
 end
 function M.clamp(v, lo, hi) return math.max(lo, math.min(hi, v)) end
 -- Final FOV from game FOV and settings.
+-- shortcut: assumes via.Camera FOV is vertical and a full-frame sensor (24 mm tall); check against the self-test if focal lengths look off.
+function M.focal_to_fov(mm) return math.deg(2 * math.atan(12 / mm)) end
+function M.fov_to_focal(fov) return 12 / math.tan(math.rad(fov) / 2) end
 function M.fov(game_fov, cfg)
-    local v = cfg.fov_mode == 2 and cfg.fov_absolute or game_fov + cfg.fov_offset
+    local v = (cfg.fov_mode == 2 and cfg.fov_absolute) or (cfg.fov_mode == 3 and M.focal_to_fov(cfg.focal_mm))
+        or game_fov + cfg.fov_offset
     return M.clamp(v, 1.0, 170.0)
 end
+-- Photo overlay: composition guides, aspect masks, panel value stepping.
+M.GUIDES = { "Off", "Thirds", "Golden ratio", "Diagonals", "Center", "Grid 4x4" }
+M.FRAMES = { { "Off" }, { "2.39:1", 2.39 }, { "1.85:1", 1.85 }, { "16:9", 16 / 9 }, { "4:3", 4 / 3 }, { "1:1", 1 }, { "4:5", 0.8 }, { "9:16", 9 / 16 } }
+-- Picture area x, y, w, h inside a w x h screen for an aspect ratio (nil = whole screen).
+function M.frame_rect(w, h, ratio)
+    if not ratio then return 0, 0, w, h end
+    if w / h > ratio then local fw = h * ratio; return (w - fw) / 2, 0, fw, h end
+    local fh = w / ratio
+    return 0, (h - fh) / 2, w, fh
+end
+-- Guide segments { x1, y1, x2, y2 } inside the picture area.
+function M.guide_lines(kind, x, y, w, h)
+    local name, out = M.GUIDES[kind], {}
+    local g = (3 - math.sqrt(5)) / 2 -- 1 - 1/phi
+    local cuts = (name == "Thirds" and { 1 / 3, 2 / 3 }) or (name == "Golden ratio" and { g, 1 - g })
+        or (name == "Grid 4x4" and { 0.25, 0.5, 0.75 })
+    if cuts then
+        for _, t in ipairs(cuts) do
+            out[#out + 1] = { x + w * t, y, x + w * t, y + h }
+            out[#out + 1] = { x, y + h * t, x + w, y + h * t }
+        end
+    elseif name == "Diagonals" then
+        out = { { x, y, x + w, y + h }, { x + w, y, x, y + h } }
+    elseif name == "Center" then
+        local cx, cy, r = x + w / 2, y + h / 2, math.min(w, h) * 0.05
+        out = { { cx - r, cy, cx + r, cy }, { cx, cy - r, cx, cy + r } }
+    end
+    return out
+end
+-- New value of a panel item after `ticks` wheel notches (fractional with the fine modifier).
+-- item.kind: "mul" (v * step^ticks), "add" (v + step*ticks), "enum" (1..n, wraps), "bool".
+function M.step_value(it, v, ticks)
+    if it.kind == "bool" then return not v end
+    if it.kind == "enum" then return (v - 1 + (ticks > 0 and 1 or -1)) % it.n + 1 end
+    v = M.clamp(v, it.lo, it.hi) -- a mul step can't leave 0
+    return M.clamp(it.kind == "mul" and v * it.step ^ ticks or v + it.step * ticks, it.lo, it.hi)
+end
+-- 0..1 position of a value on its range for the dial (log scale for multiplicative items).
+function M.dial_pos(it, v)
+    local p = it.kind == "mul" and math.log(math.max(v, 1e-9) / it.lo) / math.log(it.hi / it.lo) or (v - it.lo) / (it.hi - it.lo)
+    return M.clamp(p, 0, 1)
+end
+-- Wheel delta to whole notches: 120 per notch on Windows, but accept 1-per-notch devices too.
+function M.wheel_ticks(wd)
+    if not wd or wd == 0 then return 0 end
+    local n = math.abs(wd) >= 60 and math.floor(math.abs(wd) / 120 + 0.5) or 1
+    return wd > 0 and n or -n
+end
+
 -- Config tables come from a user-editable file: keep only well-formed entries.
 local POSE_KEYS = { "x", "y", "z", "yaw", "pitch", "roll" }
 function M.valid_pose(b)
@@ -360,9 +420,51 @@ local function app_call(name, ...)
     if not (app_td and app_obj) then return nil end
     return sdk.call_native_func(app_obj, app_td, name, ...)
 end
+-- GlobalSpeed alone leaves some motion running (characters creep, GPU cloth such as cables keeps swaying):
+-- a full freeze also stops the scene's time scale and the GPU cloth controllers.
+-- Native physics with a freeze/pause flag: GPU cloth, chains (cables, straps, hair cards), GPU strand hair (Diana).
+local FREEZE_FLAGS = { { "via.dynamics.GpuCloth", "Freeze", true }, { "via.motion.Chain", "FreezePose", true },
+    { "via.dynamics.GpuStrandsDynamics", "PauseSimulation", true } }
+-- Game controllers that drive a simulation time scale of their own (Diana's hair has a dedicated one).
+local TIME_CTRLS = { "app.GpuClothController", "app.Ch05000StrandsController" }
+local frozen -- { scene, ctrls = {comp}, flags = {{comp, prop, val, was}}, ts } while applied
+local function components(sc, tname)
+    local t = sdk.find_type_definition(tname) and sdk.typeof(tname)
+    local arr = t and sc:call("findComponents(System.Type)", t)
+    return arr and arr:get_elements() or {}
+end
+local function apply_freeze(on)
+    if on and not frozen then
+        local sc = get_scene()
+        if not sc then return end
+        local ok, ts = pcall(sc.call, sc, "get_TimeScale")
+        frozen = { scene = sc, ctrls = {}, flags = {}, ts = ok and tonumber(ts) or 1.0 }
+        for _, tname in ipairs(TIME_CTRLS) do
+            for _, c in ipairs(components(sc, tname)) do frozen.ctrls[#frozen.ctrls + 1] = c end
+        end
+        for _, f in ipairs(FREEZE_FLAGS) do
+            for _, c in ipairs(components(sc, f[1])) do
+                local got, was = pcall(c.call, c, "get_" .. f[2])
+                if got and was ~= nil then frozen.flags[#frozen.flags + 1] = { c, f[2], f[3], was } end
+            end
+        end
+    end
+    if on and frozen then
+        -- Every frame: the controllers re-apply their own time scale / flags in lateUpdate.
+        pcall(frozen.scene.call, frozen.scene, "set_TimeScale", 0.001) -- not 0, same divide-by-zero risk as GlobalSpeed
+        for _, c in ipairs(frozen.ctrls) do pcall(c.call, c, "setTimeScale", 0.0) end
+        for _, e in ipairs(frozen.flags) do pcall(e[1].call, e[1], "set_" .. e[2], e[3]) end
+    elseif not on and frozen then
+        pcall(frozen.scene.call, frozen.scene, "set_TimeScale", frozen.ts)
+        for _, c in ipairs(frozen.ctrls) do pcall(c.call, c, "setTimeScale", 1.0) end
+        for _, e in ipairs(frozen.flags) do pcall(e[1].call, e[1], "set_" .. e[2], e[4]) end
+        frozen = nil
+    end
+end
 local function update_game_speed()
     local want = cfg.game_speed
     if state.paused or (state.freecam and cfg.freecam_freeze) then want = 0.0 end
+    apply_freeze(want == 0.0)
     want = math.max(want, 0.001) -- GlobalSpeed 0 makes game scripts throw DivideByZeroException
     if want ~= state.applied_speed then
         local ok, err = pcall(app_call, "set_GlobalSpeed", want)
@@ -371,6 +473,50 @@ local function update_game_speed()
 end
 
 local function key(vk) return reframework:is_key_down(vk) end
+-- Per-frame mouse movement from the engine's HID layer (still reported while the game hides the cursor).
+local mouse_td
+local function mouse_device()
+    mouse_td = mouse_td or sdk.find_type_definition("via.hid.Mouse")
+    local m = sdk.get_native_singleton("via.hid.Mouse")
+    return m and mouse_td and sdk.call_native_func(m, mouse_td, "get_Device")
+end
+-- x, y of a vector-like engine value (Vector2f, or a ValueType such as via.Point), nil if unreadable.
+local function xy(v)
+    for _, f in ipairs({ function() return v.x, v.y end, function() return v:get_field("x"), v:get_field("y") end }) do
+        local ok, x, y = pcall(f)
+        if ok and tonumber(x) then return tonumber(x), tonumber(y) or 0 end
+    end
+end
+local function mouse_delta()
+    local dev = mouse_device()
+    local d = dev and dev:call("get_DeltaPosition")
+    if not d then return 0, 0 end
+    local x, y = xy(d)
+    return x or 0, y or 0
+end
+-- What the mouse API looks like in this game, for the self-test report.
+local function mouse_report()
+    local dev = mouse_device()
+    if not dev then return "no via.hid.Mouse device (td " .. tostring(mouse_td ~= nil) .. ")" end
+    local td, names = dev:get_type_definition(), {}
+    local out = { "device " .. td:get_full_name() }
+    while td do
+        for _, m in ipairs(td:get_methods()) do
+            local n = m:get_name()
+            if n:find("Delta") or n:find("Pos") or n:find("Wheel") then
+                local r = m:get_return_type()
+                names[#names + 1] = td:get_name() .. "." .. n .. ":" .. (r and r:get_full_name() or "?")
+            end
+        end
+        td = td:get_parent_type()
+    end
+    out[#out + 1] = table.concat(names, " ")
+    local ok, d = pcall(function() return dev:call("get_DeltaPosition") end)
+    out[#out + 1] = "get_DeltaPosition -> " .. (ok and (type(d) .. " " .. tostring(d)) or ("error " .. tostring(d)))
+    if ok and d then out[#out + 1] = "xy " .. tostring(xy(d)) end
+    out[#out + 1] = "wheel " .. tostring(dev:call("get_WheelDelta"))
+    return table.concat(out, " | ")
+end
 
 local function update_free(dt, base_pos, base_rot)
     local f = state.free
@@ -389,6 +535,16 @@ local function update_free(dt, base_pos, base_rot)
     if key(VK.DOWN) then f.pitch = f.pitch - turn end
     if key(VK.Z) then f.roll = f.roll + turn end
     if key(VK.C) then f.roll = f.roll - turn end
+    if cfg.mouse_look and not reframework:is_drawing_ui() then
+        local ok, mx, my = pcall(mouse_delta)
+        if ok then
+            f.yaw = f.yaw - mx * cfg.mouse_sens
+            f.pitch = f.pitch + (cfg.mouse_invert_y and my or -my) * cfg.mouse_sens
+        else
+            cfg.mouse_look = false -- don't fail every frame; the error is shown in the menu
+            state.last_error = "mouse look: " .. tostring(mx)
+        end
+    end
     f.pitch = M.clamp(f.pitch, -89.0, 89.0)
     local mv = { x = 0, y = 0, z = 0 }
     if key(VK.I) then mv.z = mv.z - 1 end
@@ -444,6 +600,7 @@ local function apply()
     tr:call("set_Position", Vector3f.new(new_pos.x, new_pos.y, new_pos.z))
     tr:call("set_Rotation", Quaternion.new(new_q.w, new_q.x, new_q.y, new_q.z))
     cam:call("set_FOV", M.fov(fov, cfg))
+    state.game_fov = fov
     if cfg.near_override then cam:call("set_NearClipPlane", cfg.near_clip) end
     if cfg.far_override then cam:call("set_FarClipPlane", cfg.far_clip) end
     state.frames = state.frames + 1
@@ -523,6 +680,7 @@ end
 -- Leave the game as we found it when scripts are reloaded.
 re.on_script_reset(function()
     show_all()
+    apply_freeze(false)
     if state.applied_speed and state.applied_speed ~= 1.0 then pcall(app_call, "set_GlobalSpeed", 1.0) end
 end)
 
@@ -591,6 +749,10 @@ local function self_test(request)
     local ok, spd = pcall(app_call, "get_GlobalSpeed")
     check("app.global_speed", ok and type(spd) == "number", tostring(spd))
     check("hud.callback", hud_supported, "re.on_pre_gui_draw_element")
+    local mok, rep = pcall(mouse_report)
+    check("mouse.api", mok, tostring(rep))
+    local dok, ds = pcall(function() return imgui.get_display_size() end)
+    check("overlay.api", draw ~= nil and draw.line ~= nil and dok and ds ~= nil, dok and ds and (tostring(ds.x) .. "x" .. tostring(ds.y)) or tostring(ds))
     local sok, n = pcall(scan_characters)
     local names = {}
     for i = 1, math.min(10, #chars.list) do
@@ -621,7 +783,7 @@ local function self_test(request)
     end
     r.runtime = { fx_disabled = state.fx_disabled, params_applied = state.params_applied, frames_applied = state.frames, restores = state.restores, errors = state.errors,
         last_error = state.last_error, status = state.status, freecam = state.freecam, hud_hidden = hud_hidden(),
-        gui_blocked = state.gui_blocked or 0, param_check = state.param_check, hidden_count = (function()
+        gui_blocked = state.gui_blocked or 0, mouse_max = state.mouse_max, param_check = state.param_check, hidden_count = (function()
             local n = 0; for _ in pairs(chars.hidden) do n = n + 1 end; return n end)() }
     json.dump_file(RESULT_FILE, r)
     log.info("[" .. MOD .. "] self-test " .. (r.pass and "PASS" or "FAIL"))
@@ -636,7 +798,10 @@ local function pressed(vk)
     prev_keys[vk] = down
     return down and not was
 end
+local reset_photo_params -- set once the photo panel exists
 local function set_freecam(on)
+    if not on and state.freecam and reset_photo_params then reset_photo_params() end -- before state.free goes: roll resets there
+    if on ~= state.freecam then state.overlay = on and 1 or 0 end -- the viewfinder belongs to the free camera
     state.freecam = on
     state.free = nil
 end
@@ -670,6 +835,12 @@ re.on_frame(function()
     if pressed(VK.F10) then state.paused = not state.paused end
     update_game_speed()
     enforce_hidden()
+    local mok, mx, my = pcall(mouse_delta)
+    if mok then
+        state.mouse = { x = mx, y = my }
+        local mm = state.mouse_max or { x = 0, y = 0 }
+        state.mouse_max = { x = math.max(mm.x, math.abs(mx)), y = math.max(mm.y, math.abs(my)) }
+    end
 
     -- External test hook: a request file can override settings, then a report is written a few frames later.
     if frame_no % 30 == 0 and not pending then
@@ -682,6 +853,7 @@ re.on_frame(function()
                 cfg.fx_params = M.sanitize_params(cfg.fx_params)
             end
             if req.freecam ~= nil then set_freecam(req.freecam) end
+            if type(req.overlay) == "number" then state.overlay = req.overlay end
             pending = { req = req, at = frame_no + 60 }
         end
     end
@@ -700,6 +872,26 @@ local function sld(label, k, lo, hi, fmt)
 end
 local function reset_btn(label, keys)
     if imgui.button(label) then for _, k in ipairs(keys) do cfg[k] = DEFAULTS[k] end; dirty = true end
+end
+
+local function set_override(tname, name, v)
+    cfg.fx_params[tname] = cfg.fx_params[tname] or {}
+    cfg.fx_params[tname][name] = v
+    dirty = true
+    return cfg.fx_params[tname]
+end
+-- Slider for one depth-of-field property: shows the game's value until moved, then overrides it.
+local DOF = "via.render.DepthOfField"
+local function dof_slider(prop, label, lo, hi, fmt)
+    local cam = get_camera()
+    if not cam then return end
+    local comp, t = param_comp(cam:call("get_GameObject"), DOF)
+    local p = comp and t.by_name[prop]
+    if not p then imgui.text(label .. ": not available"); return end
+    local ov = cfg.fx_params[DOF] and cfg.fx_params[DOF][prop]
+    local cur = ov ~= nil and ov or tonumber(p.get:call(comp)) or lo
+    local c, v = imgui.slider_float(label .. (ov ~= nil and " *" or "") .. "###lens" .. prop, cur, lo, hi, fmt)
+    if c then set_override(DOF, prop, v) end
 end
 
 -- Shows the game's value until edited; an edited value is an override (marked *), applied while the mod is active.
@@ -723,12 +915,7 @@ local function draw_params()
                         cur = tonumber(cur) or 0.0
                         c, v = imgui.drag_float(label, cur, math.max(math.abs(cur) * 0.01, 0.001), -1e6, 1e6, "%.4f")
                     end
-                    if c then
-                        cfg.fx_params[tname] = cfg.fx_params[tname] or {}
-                        cfg.fx_params[tname][p.name] = v
-                        ov = cfg.fx_params[tname]
-                        dirty = true
-                    end
+                    if c then ov = set_override(tname, p.name, v) end
                 end
                 if ov and imgui.button("Reset " .. tname:sub(12)) then cfg.fx_params[tname] = nil; dirty = true end
                 imgui.tree_pop()
@@ -737,6 +924,252 @@ local function draw_params()
     end
 end
 
+---------------------------------------------------------------- photo overlay (drawn in game, works with the menu closed)
+local TONE = "via.render.ToneMapping"
+-- Current value of a render parameter (our override, else the game's) and whether it is overridden.
+local function param_value(tname, prop)
+    local ov = cfg.fx_params[tname] and cfg.fx_params[tname][prop]
+    if ov ~= nil then return ov, true end
+    local cam = get_camera()
+    if not cam then return nil, false end
+    local comp, t = param_comp(cam:call("get_GameObject"), tname)
+    local p = comp and t.by_name[prop]
+    return p and tonumber(p.get:call(comp)) or nil, false
+end
+local function clear_override(tname, prop)
+    local t = cfg.fx_params[tname]
+    if not t then return end
+    t[prop] = nil
+    if not next(t) then cfg.fx_params[tname] = nil end
+    dirty = true
+end
+local function param_item(label, tname, prop, kind, step, lo, hi, fmt)
+    return { label = label, kind = kind, step = step, lo = lo, hi = hi, fmt = fmt,
+        get = function() return param_value(tname, prop) end,
+        set = function(v) set_override(tname, prop, v) end,
+        reset = function() clear_override(tname, prop) end }
+end
+local function cfg_item(label, k, kind, step, lo, hi, fmt, names)
+    return { label = label, kind = kind, step = step, lo = lo, hi = hi, fmt = fmt, names = names, n = names and #names,
+        get = function() return cfg[k], cfg[k] ~= DEFAULTS[k] end,
+        set = function(v) cfg[k] = v; dirty = true end,
+        reset = function() cfg[k] = DEFAULTS[k]; dirty = true end }
+end
+local function frame_names() local t = {}; for i, f in ipairs(M.FRAMES) do t[i] = f[1] end; return t end
+local function roll_target() return state.freecam and state.free or nil end -- free camera has its own roll
+local PANEL = {
+    { label = "Focal length", kind = "mul", step = 1.05, lo = 10, hi = 400, fmt = "%.0fmm",
+        get = function()
+            if cfg.fov_mode == 3 then return cfg.focal_mm, true end
+            return state.game_fov and M.fov_to_focal(M.fov(state.game_fov, cfg)), cfg.fov_mode ~= 1 or cfg.fov_offset ~= 0
+        end,
+        set = function(v) cfg.fov_mode, cfg.focal_mm = 3, v; dirty = true end,
+        reset = function() for _, k in ipairs({ "fov_mode", "fov_offset", "fov_absolute", "focal_mm" }) do cfg[k] = DEFAULTS[k] end; dirty = true end },
+    param_item("Aperture", DOF, "FNumber", "mul", 2 ^ (1 / 6), 0.7, 32, "f/%.1f"), -- one step = 1/3 stop
+    param_item("Focus distance", DOF, "FocusDistance", "mul", 1.05, 0.1, 1000, "%.2fm"),
+    param_item("Exposure EV", TONE, "EV", "add", 0.1, -10, 10, "%+.1f"),
+    { label = "Roll", kind = "add", step = 1, lo = -180, hi = 180, fmt = "%+.1f",
+        get = function() local f = roll_target(); local r = f and f.roll or cfg.roll; return r, r ~= 0 end,
+        set = function(v) local f = roll_target(); if f then f.roll = v else cfg.roll = v; dirty = true end end,
+        reset = function() local f = roll_target(); if f then f.roll = 0 else cfg.roll = 0; dirty = true end end },
+    cfg_item("Move speed", "free_speed", "mul", 1.1, 0.5, 50, "%.1fm/s"),
+    cfg_item("Game speed", "game_speed", "add", 0.05, 0, 2, "x%.2f"),
+    cfg_item("Guide", "guide", "enum", nil, nil, nil, nil, M.GUIDES),
+    cfg_item("Frame", "frame", "enum", nil, nil, nil, nil, frame_names()),
+    cfg_item("Depth of field", "fx_dof", "bool"),
+    cfg_item("Hide HUD", "hide_hud", "bool"),
+    { label = "Pause", kind = "bool", get = function() return state.paused, state.paused end,
+        set = function(v) state.paused = v end, reset = function() state.paused = false end },
+}
+-- Short names for the viewfinder; the first LENS_N items form the big readout row, the rest the settings row.
+local SHORT, LENS_N = { "FOCAL", "APERTURE", "FOCUS", "EV", "ROLL", "MOVE", "TIME", "GUIDE", "FRAME", "DOF", "HUD", "PAUSE" }, 5
+for i, it in ipairs(PANEL) do it.short = SHORT[i] or it.label:upper() end
+state.overlay, state.sel = 0, 1 -- overlay: 0 off, 1 panel + guides, 2 guides only
+-- Shot settings are per free-camera session: lens, exposure, roll, game speed and pause go back to the game's values on exit.
+-- Move speed, guide, frame, DOF and HUD toggles are preferences and stay.
+local SESSION = { FOCAL = true, APERTURE = true, FOCUS = true, EV = true, ROLL = true, TIME = true, PAUSE = true }
+reset_photo_params = function() for _, it in ipairs(PANEL) do if SESSION[it.short] then it.reset() end end end
+-- While the panel reads the wheel and keys, the player's command checks (isDown*, isTrigger*, isRelease*) see nothing
+-- pressed, so the wheel no longer switches weapons. Real-time input, so this also works while paused.
+-- Only while the wheel turns: it adjusts the panel instead of switching weapons; other input (WASD...) passes.
+local function input_blocked()
+    if state.overlay ~= 1 or reframework:is_drawing_ui() then return false end
+    local dev = mouse_device()
+    return M.wheel_ticks(tonumber(dev and dev:call("get_WheelDelta"))) ~= 0
+end
+do
+    local td = sdk.find_type_definition("app.PlayerCommandUpdater")
+    for _, m in ipairs(td and td:get_methods() or {}) do
+        if m:get_name():match("^is[DTR]") then
+            sdk.hook(m, nil, function(retval) if input_blocked() then return sdk.to_ptr(0) end return retval end)
+        end
+    end
+end
+
+local function value_text(it, v)
+    if v == nil then return "n/a" end
+    if it.kind == "bool" then return v and "ON" or "OFF" end
+    if it.kind == "enum" then return it.names[v] or "?" end
+    return string.format(it.fmt, v)
+end
+local function handle_panel_keys()
+    if pressed(VK.NEXT) then state.sel = state.sel % #PANEL + 1 end
+    if pressed(VK.PRIOR) then state.sel = (state.sel - 2) % #PANEL + 1 end
+    local dev = mouse_device()
+    local ticks = M.wheel_ticks(tonumber(dev and dev:call("get_WheelDelta")))
+    if pressed(VK.PLUS) then ticks = ticks + 1 end
+    if pressed(VK.MINUS) then ticks = ticks - 1 end
+    local it = PANEL[state.sel]
+    if pressed(VK.BACK) then it.reset(); return end
+    if ticks == 0 then return end
+    local v = it.get()
+    if v == nil then return end -- e.g. depth of field off in the game's settings
+    if key(VK.SHIFT) then ticks = ticks * 5 elseif key(VK.CTRL) then ticks = ticks * 0.2 end
+    it.set(M.step_value(it, v, ticks))
+end
+
+local WHITE, DIM, GUIDE_C, BLACK, SHADOW, ACCENT, GREEN, RED = -- ABGR
+    0xFFFFFFFF, 0xA0FFFFFF, 0x90FFFFFF, 0xFF000000, 0xB0000000, 0xFF2EB8FF, 0xFF7CE07C, 0xFF5A5AFF
+local fonts -- { big, small }; nil until loaded, false entries when load_font is unavailable
+local function text(str, x, y, col, font)
+    if font then imgui.push_font(font) end
+    draw.text(str, x + 2, y + 2, SHADOW) -- no background box: a drop shadow keeps text readable on bright scenes
+    draw.text(str, x, y, col)
+    if font then imgui.pop_font() end
+end
+local function text_w(str, font)
+    if font then imgui.push_font(font) end
+    local tw = imgui.calc_text_size(str).x
+    if font then imgui.pop_font() end
+    return tw
+end
+local rect = function(...) draw.filled_rect(...) end
+-- Viewfinder corner brackets of arm length `arm` and thickness `t`.
+local function brackets(x, y, w, h, arm, t, col)
+    for _, c in ipairs({ { x, y, 1, 1 }, { x + w, y, -1, 1 }, { x, y + h, 1, -1 }, { x + w, y + h, -1, -1 } }) do
+        local cx, cy, sx, sy = c[1], c[2], c[3], c[4]
+        rect(sx > 0 and cx or cx - arm, sy > 0 and cy or cy - t, arm, t, col)
+        rect(sx > 0 and cx or cx - t, sy > 0 and cy or cy - arm, t, arm, col)
+    end
+end
+-- Draws `items` ({ str, col, font }) left to right from x, returns the end x.
+local function run(items, x, y, gap)
+    for _, it in ipairs(items) do text(it[1], x, y, it[2], it[3]); x = x + text_w(it[1], it[3]) + gap end
+    return x
+end
+
+local function draw_viewfinder(x, y, fw, fh, h)
+    -- The default ImGui font is ~13 px: load fonts sized for the screen (18 / 13 px at 1080p). nil path = default font.
+    local S = math.floor(18 * h / 1080 + 0.5)
+    if fonts == nil then fonts = { imgui.load_font(nil, S) or false, imgui.load_font(nil, math.floor(S * 0.72 + 0.5)) or false } end
+    local big, small = fonts[1] or nil, fonts[2] or nil
+    local sh = S * 0.72 -- small text height
+    local m = math.min(fw, fh)
+    local t = math.max(2, math.floor(h / 540)) -- stroke width
+    local inset, pad = m * 0.03, S * 0.6
+    brackets(x + inset, y + inset, fw - inset * 2, fh - inset * 2, m * 0.05, t, DIM)
+
+    -- top bar: record dot + mode + status tags on the left, key hint on the right
+    local ty, lx = y + inset + pad, x + inset + pad
+    rect(lx, ty + sh * 0.2, sh * 0.6, sh * 0.6, RED)
+    local tags = { { "PHOTO MODE", WHITE, small }, { state.freecam and "FREE CAM" or "GAME CAM", DIM, small } }
+    if state.paused then tags[#tags + 1] = { "PAUSED", ACCENT, small } end
+    if M.FRAMES[cfg.frame] and M.FRAMES[cfg.frame][2] then tags[#tags + 1] = { M.FRAMES[cfg.frame][1], DIM, small } end
+    if not (cfg.enabled or state.freecam) then tags[#tags + 1] = { "MOD OFF - F6 / F7", RED, small } end
+    run(tags, lx + sh, ty, S)
+    local hint = "F12 shutter   PgUp/Dn select   Wheel adjust   Bksp reset   F5 hide"
+    text(hint, x + fw - inset - pad - text_w(hint, small), ty, DIM, small)
+
+    -- bottom bar: big lens readout (label over value), settings chips below
+    local items = {}
+    for i, it in ipairs(PANEL) do
+        local v, changed = it.get()
+        items[i] = { it = it, v = v, val = value_text(it, v), changed = changed, sel = i == state.sel }
+    end
+    local bottom = y + fh - math.max(inset, h * 0.05)
+    local chip_y = bottom - pad - sh
+    local val_y = chip_y - pad * 1.6 - S
+    local lab_y = val_y - sh * 1.15
+
+    local gap, total = S * 1.8, 0
+    for i = 1, LENS_N do
+        local e = items[i]
+        e.w = math.max(text_w(e.val, big), text_w(e.it.short, small))
+        total = total + e.w + (i > 1 and gap or 0)
+    end
+    local cx = x + (fw - total) / 2
+    for i = 1, LENS_N do
+        local e = items[i]
+        text(e.it.short, cx, lab_y, e.sel and ACCENT or DIM, small)
+        if e.changed then rect(cx + text_w(e.it.short, small) + sh * 0.3, lab_y + sh * 0.35, sh * 0.3, sh * 0.3, ACCENT) end
+        text(e.val, cx, val_y, e.sel and ACCENT or WHITE, big)
+        if e.sel then rect(cx, val_y + S * 1.15, e.w, t, ACCENT) end
+        cx = cx + e.w + gap
+    end
+
+    local cgap = S * 1.3
+    total = 0
+    for i = LENS_N + 1, #items do
+        local e = items[i]
+        e.lw = text_w(e.it.short .. " ", small)
+        e.w = e.lw + text_w(e.val, small)
+        total = total + e.w + (i > LENS_N + 1 and cgap or 0)
+    end
+    cx = x + (fw - total) / 2
+    for i = LENS_N + 1, #items do
+        local e = items[i]
+        text(e.it.short, cx, chip_y, e.sel and ACCENT or DIM, small)
+        text(e.val, cx + e.lw, chip_y, e.sel and ACCENT or (e.changed and WHITE or DIM), small)
+        if e.sel then rect(cx, chip_y + sh * 1.15, e.w, t, ACCENT) end
+        cx = cx + e.w + cgap
+    end
+
+    -- dial above the bar: where the selected value sits in its range
+    local e = items[state.sel]
+    if e and e.v ~= nil and (e.it.kind == "mul" or e.it.kind == "add") then
+        local dw = fw * 0.28
+        local dx, dy = x + (fw - dw) / 2, lab_y - pad - S * 0.6
+        for k = 0, 20 do
+            local th = k % 5 == 0 and S * 0.5 or S * 0.25
+            rect(dx + dw * k / 20 - t / 2, dy - th, t, th, DIM)
+        end
+        rect(dx, dy, dw, t, DIM)
+        local px = dx + dw * M.dial_pos(e.it, e.v)
+        rect(px - t, dy - S * 0.75, t * 2, S * 0.75 + t * 3, ACCENT)
+    end
+end
+
+-- Black bars outside the chosen aspect ratio; returns the picture area. Also drawn during the shutter so screenshots get the crop.
+local function draw_masks()
+    local ds = imgui.get_display_size()
+    local w, h = ds.x, ds.y
+    local x, y, fw, fh = M.frame_rect(w, h, M.FRAMES[cfg.frame] and M.FRAMES[cfg.frame][2])
+    if fw < w then rect(0, 0, x, h, BLACK); rect(x + fw, 0, w - x - fw, h, BLACK) end
+    if fh < h then rect(0, 0, w, y, BLACK); rect(0, y + fh, w, h - y - fh, BLACK) end
+    return x, y, fw, fh, h
+end
+local function draw_overlay()
+    local x, y, fw, fh, h = draw_masks()
+    for _, l in ipairs(M.guide_lines(cfg.guide, x, y, fw, fh)) do draw.line(l[1], l[2], l[3], l[4], GUIDE_C) end
+    -- Level: the horizon tilt that the current roll puts on screen; green when level.
+    local f = roll_target()
+    local roll = f and f.roll or cfg.roll
+    local cx, cy, r = x + fw / 2, y + fh / 2, math.min(fw, fh) * 0.08
+    local dx, dy = math.cos(math.rad(roll)) * r, math.sin(math.rad(roll)) * r
+    draw.line(cx - r * 1.3, cy, cx - r, cy, GUIDE_C); draw.line(cx + r, cy, cx + r * 1.3, cy, GUIDE_C)
+    draw.line(cx - dx, cy - dy, cx + dx, cy + dy, math.abs(roll) < 0.5 and GREEN or WHITE)
+    if state.overlay == 1 then draw_viewfinder(x, y, fw, fh, h) end
+end
+local guarded_draw, guarded_keys, guarded_masks = guarded(draw_overlay), guarded(handle_panel_keys), guarded(draw_masks)
+local shutter = 0 -- frames the overlay stays hidden after the screenshot key
+re.on_frame(function()
+    if pressed(VK.F5) then state.overlay = state.overlay > 0 and 0 or 1 end
+    -- Steam's F12 grabs the frame with our drawing in it: hide while held and a few frames after.
+    if key(VK.F12) then shutter = 10 elseif shutter > 0 then shutter = shutter - 1 end
+    if state.overlay == 1 and not reframework:is_drawing_ui() then guarded_keys() end
+    if state.overlay > 0 then if shutter == 0 then guarded_draw() else guarded_masks() end end
+end)
+
 re.on_draw_ui(function()
     if not imgui.tree_node(MOD) then return end
     chk("Enabled (F6)", "enabled")
@@ -744,12 +1177,25 @@ re.on_draw_ui(function()
     imgui.text("Status: " .. state.status)
     if state.last_error then imgui.text("Last error: " .. state.last_error) end
 
-    if imgui.tree_node("Field of view") then
-        local cc, mode = imgui.combo("FOV mode", cfg.fov_mode, { "Offset from game", "Absolute" })
+    if imgui.tree_node("Lens (FOV / focal length / aperture / focus)") then
+        local cc, mode = imgui.combo("FOV mode", cfg.fov_mode, { "Offset from game", "Absolute", "Focal length" })
         if cc then cfg.fov_mode = mode; dirty = true end
         if cfg.fov_mode == 2 then sld("FOV", "fov_absolute", 10, 150, "%.1f deg")
+        elseif cfg.fov_mode == 3 then sld("Focal length", "focal_mm", 10, 400, "%.0f mm")
         else sld("FOV offset", "fov_offset", -60, 60, "%+.1f deg") end
-        reset_btn("Reset FOV", { "fov_mode", "fov_offset", "fov_absolute" })
+        if state.game_fov then
+            imgui.text(string.format("Game: %.1f deg = %.0f mm", state.game_fov, M.fov_to_focal(state.game_fov)))
+        end
+        reset_btn("Reset FOV", { "fov_mode", "fov_offset", "fov_absolute", "focal_mm" })
+        imgui.text("Aperture / focus need Depth of field on in the game's graphics settings.")
+        if not (cfg.enabled or state.freecam) then imgui.text("!! Mod is off: press F6 (Enabled) or F7 (Free camera) or these sliders do nothing.") end
+        dof_slider("FNumber", "Aperture", 0.7, 32, "f/%.1f")
+        dof_slider("FocusDistance", "Focus distance", 0.1, 100, "%.2f m")
+        if cfg.fx_params[DOF] and imgui.button("Reset aperture / focus") then
+            cfg.fx_params[DOF].FNumber, cfg.fx_params[DOF].FocusDistance = nil, nil
+            if not next(cfg.fx_params[DOF]) then cfg.fx_params[DOF] = nil end
+            dirty = true
+        end
         imgui.tree_pop()
     end
     if imgui.tree_node("Position offset (camera-local)") then
@@ -778,6 +1224,15 @@ re.on_draw_ui(function()
         imgui.tree_pop()
     end
     if imgui.tree_node("Render parameters") then draw_params() imgui.tree_pop() end
+    if imgui.tree_node("Photo overlay (F5)") then
+        local oc, ov = imgui.combo("Overlay", state.overlay + 1, { "Off", "Panel + guides", "Guides only" })
+        if oc then state.overlay = ov - 1 end
+        local gc, gv = imgui.combo("Guide", cfg.guide, M.GUIDES); if gc then cfg.guide = gv; dirty = true end
+        local fc, fv = imgui.combo("Frame", cfg.frame, frame_names()); if fc then cfg.frame = fv; dirty = true end
+        imgui.text("Shown in the free camera, F5 toggles it, hidden while F12 is held. PgUp/PgDn select, mouse wheel or +/- adjust")
+        imgui.text("(hold Shift x5, Ctrl x0.2), Backspace resets the selected item to the game's value.")
+        imgui.tree_pop()
+    end
     if imgui.tree_node("Hide HUD / characters") then
         if not hud_supported then imgui.text("HUD hiding needs a newer REFramework (re.on_pre_gui_draw_element).") end
         chk("Hide HUD (F8)", "hide_hud")
@@ -804,10 +1259,17 @@ re.on_draw_ui(function()
         sld("Move speed", "free_speed", 0.5, 50, "%.1f m/s")
         sld("Turn speed", "free_turn", 10, 360, "%.0f deg/s")
         sld("Shift multiplier", "free_fast", 1, 20, "x%.1f")
+        chk("Mouse look", "mouse_look")
+        imgui.text("Mouse look works only in Free camera (F7) with this menu closed (Insert).")
+        sld("Mouse sensitivity", "mouse_sens", 0.01, 1.0, "%.2f")
+        chk("Invert mouse Y", "mouse_invert_y")
+        if state.mouse then
+            imgui.text(string.format("Mouse delta %.2f, %.2f  (max %.2f, %.2f)", state.mouse.x, state.mouse.y, state.mouse_max.x, state.mouse_max.y))
+        end
         chk("Pause game while free camera is on", "freecam_freeze")
         local pc, pv = imgui.checkbox("Pause game (F10)", state.paused); if pc then state.paused = pv end
         sld("Game speed", "game_speed", 0.0, 2.0, "x%.2f")
-        imgui.text("Keys: I/K fwd/back  J/L left/right  U/O down/up  arrows look  Z/C roll  Shift fast  Ctrl slow")
+        imgui.text("Keys: I/K fwd/back  J/L left/right  U/O down/up  mouse/arrows look  Z/C roll  Shift fast  Ctrl slow")
         imgui.tree_pop()
     end
     if imgui.tree_node("Saved views") then
